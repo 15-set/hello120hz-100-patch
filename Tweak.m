@@ -134,6 +134,7 @@ static void hz_install_frame_hooks(void) {
 // 所有 PSSpecifier / PSListController 相关类型都走动态消息，
 // 这样在 SpringBoard 里加载时不会因为找不到 Preferences 符号而失败。
 
+typedef id   (*Msg0)(id, SEL);
 typedef id   (*Msg1)(id, SEL, id);
 typedef void (*Void2)(id, SEL, id, id);
 typedef NSArray *(*SpecsIMP)(id, SEL);
@@ -195,7 +196,7 @@ static BOOL hz_rate_values(NSArray *vals) {
 static BOOL hz_is_rate_list(id spec) {
     if (!spec || ![spec respondsToSelector:@selector(values)]) return NO;
     NSArray *vals = nil;
-    @try { vals = ((Msg1)objc_msgSend)(spec, @selector(values)); } @catch (__unused NSException *e) {}
+    @try { vals = ((Msg0)objc_msgSend)(spec, @selector(values)); } @catch (__unused NSException *e) {}
     return hz_rate_values(vals);
 }
 
@@ -268,9 +269,9 @@ static void hz_patch_spec(id spec, id owner) {
     if (!hz_is_target_list(spec, owner)) return;
 
     NSArray *vals = nil, *titles = nil;
-    @try { vals = ((Msg1)objc_msgSend)(spec, @selector(values)); } @catch (__unused NSException *e) {}
+    @try { vals = ((Msg0)objc_msgSend)(spec, @selector(values)); } @catch (__unused NSException *e) {}
     if ([spec respondsToSelector:@selector(titles)]) {
-        @try { titles = ((Msg1)objc_msgSend)(spec, @selector(titles)); } @catch (__unused NSException *e) {}
+        @try { titles = ((Msg0)objc_msgSend)(spec, @selector(titles)); } @catch (__unused NSException *e) {}
     }
 
     NSArray *nv = nil, *nt = nil;
@@ -301,7 +302,7 @@ static void hk_setvals_spec(id self, SEL _cmd, id values, id titles) {
                 if (hz_spec_in_orig_domain(self)) {
                     mine = YES;
                 } else if ([self respondsToSelector:@selector(target)]) {
-                    id tgt = ((Msg1)objc_msgSend)(self, @selector(target));
+                    id tgt = ((Msg0)objc_msgSend)(self, @selector(target));
                     mine = hz_in_hello_panel(tgt);
                 }
             } @catch (__unused NSException *e) {}
@@ -333,7 +334,7 @@ static NSArray *hk_specs_ps(id self, SEL _cmd) {
     // PSListItemsController 的父 specifier 必须在原实现构造行之前改掉
     Class li = objc_getClass("PSListItemsController");
     if (li && [self isKindOfClass:li] && [self respondsToSelector:@selector(specifier)]) {
-        @try { hz_patch_spec(((Msg1)objc_msgSend)(self, @selector(specifier)), self); }
+        @try { hz_patch_spec(((Msg0)objc_msgSend)(self, @selector(specifier)), self); }
         @catch (__unused NSException *e) {}
     }
     NSArray *r = o_specs_ps ? o_specs_ps(self, _cmd) : nil;
@@ -343,7 +344,7 @@ static NSArray *hk_specs_ps(id self, SEL _cmd) {
 
 static NSArray *hk_specs_li(id self, SEL _cmd) {
     if ([self respondsToSelector:@selector(specifier)]) {
-        @try { hz_patch_spec(((Msg1)objc_msgSend)(self, @selector(specifier)), self); }
+        @try { hz_patch_spec(((Msg0)objc_msgSend)(self, @selector(specifier)), self); }
         @catch (__unused NSException *e) {}
     }
     NSArray *r = o_specs_li ? o_specs_li(self, _cmd) : nil;
