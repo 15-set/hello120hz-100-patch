@@ -38,8 +38,11 @@ jobs:
         run: |
           set -euo pipefail
           ar -t dist/com.king.hz90_1.0.0_iphoneos-arm.deb
-          ar -p dist/com.king.hz90_1.0.0_iphoneos-arm.deb data.tar.gz | tar -tzf -
-          ar -p dist/com.king.hz90_1.0.0_iphoneos-arm.deb control.tar.gz | tar -xzOf - ./control
+          rm -rf verify && mkdir -p verify
+          cd verify
+          ar -x ../dist/com.king.hz90_1.0.0_iphoneos-arm.deb
+          tar -tzf data.tar.gz
+          tar -xzOf control.tar.gz ./control
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
