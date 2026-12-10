@@ -1,12 +1,12 @@
-// 0aaa100hz —— Hello 120Hz 的 100Hz 档位扩展（独立补丁）
+// 0aaa100hz —— Hello 120Hz 的 90/100Hz 档位扩展（独立补丁）
 //
 // 设计约束：
 //   * 不修改、不替换原插件（cn.zqbb.fix120hz）的任何文件，可单独安装 / 卸载
-//   * 只在内存里给设置面板的「优选帧率」列表追加一个 100 档
-//   * 选中 100 时，把刷新率上限钳制到 100；选其它档位时本扩展完全不干预
+//   * 只在内存里给设置面板的「优选帧率」列表追加 90 和 100 两档
+//   * 选中 90 或 100 时，把刷新率上限钳制到对应值；选其它档位时本扩展完全不干预
 //
 // 进程角色：
-//   Preferences            -> 追加 100 档 + 记录选择
+//   Preferences            -> 追加 90 / 100 档 + 记录选择
 //   SpringBoard/backboardd/replayd -> 钳制 PreferredFrameRateRange 上限
 
 #import <Foundation/Foundation.h>
@@ -47,7 +47,7 @@ static void hz_load_cap(void) {
     if (cap > 0 && cap < 30) cap = 30;
     if (cap > 240) cap = 240;
     gCap = cap;
-    NSLog(@"[Hz100] cap = %d", gCap);
+    NSLog(@"[HzExt] cap = %d", gCap);
 }
 
 static void hz_write_cap(int cap) {
@@ -55,7 +55,7 @@ static void hz_write_cap(int cap) {
     CFPreferencesSetAppValue((__bridge CFStringRef)kKeyCap, (__bridge CFNumberRef)n,
                              (__bridge CFStringRef)kDomain);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
-    NSLog(@"[Hz100] wrote cap = %d", cap);
+    NSLog(@"[HzExt] wrote cap = %d", cap);
 }
 
 static void hz_broadcast(void) {
@@ -118,15 +118,15 @@ static void hz_install_frame_hooks(void) {
 
     Class c = objc_getClass("CALayer");
     IMP old = NULL;
-    if (hz_hook_own(c, sel, (IMP)hk_calayer, &old)) { o_calayer = (RangeIMP)old; NSLog(@"[Hz100] hooked CALayer"); }
+    if (hz_hook_own(c, sel, (IMP)hk_calayer, &old)) { o_calayer = (RangeIMP)old; NSLog(@"[HzExt] hooked CALayer"); }
 
     c = objc_getClass("UIView");
     old = NULL;
-    if (hz_hook_own(c, sel, (IMP)hk_uiview, &old)) { o_uiview = (RangeIMP)old; NSLog(@"[Hz100] hooked UIView"); }
+    if (hz_hook_own(c, sel, (IMP)hk_uiview, &old)) { o_uiview = (RangeIMP)old; NSLog(@"[HzExt] hooked UIView"); }
 
     c = objc_getClass("CADisplayLink");
     old = NULL;
-    if (hz_hook_own(c, sel, (IMP)hk_link, &old)) { o_link = (RangeIMP)old; NSLog(@"[Hz100] hooked CADisplayLink"); }
+    if (hz_hook_own(c, sel, (IMP)hk_link, &old)) { o_link = (RangeIMP)old; NSLog(@"[HzExt] hooked CADisplayLink"); }
 }
 
 // ---------------------------------------------------------------- 设置面板
@@ -217,50 +217,70 @@ static BOOL hz_is_target_list(id spec, id owner) {
     return hz_spec_in_orig_domain(spec) || hz_in_hello_panel(owner);
 }
 
-// 生成插入 100 后的 values / titles；不满足条件返回 NO
+// 用 120 的标题做模板："120 Hz" -> "90 Hz" / "100 Hz"
+static NSString *hz_title_for(NSString *tpl, int hz) {
+    NSString *num = [NSString stringWithFormat:@"%d", hz];
+    if ([tpl isKindOfClass:[NSString class]] && tpl.length > 0) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"[0-9]+"
+                                                                           options:0 error:nil];
+        NSString *t = [re stringByReplacingMatchesInString:tpl options:0
+                                                     range:NSMakeRange(0, tpl.length)
+                                              withTemplate:num];
+        if (t.length > 0) return t;
+    }
+    return [NSString stringWithFormat:@"%@ Hz", num];
+}
+
+// 在 values / titles 中补齐 90、100 两档；没有变化返回 NO
 static BOOL hz_build_patch(NSArray *vals, NSArray *titles,
                            NSArray **outVals, NSArray **outTitles) {
     if (!hz_rate_values(vals)) return NO;
+
+    BOOL has90 = NO, has100 = NO;
     for (id v in vals) {
         double d = hz_value_of(v);
-        if (d > 99.5 && d < 100.5) return NO;                  // 已经加过
+        if (d > 89.5 && d < 90.5) has90 = YES;
+        if (d > 99.5 && d < 100.5) has100 = YES;
     }
-
-    // 插到最后一个小于 100 的档位后面，保持列表递增
-    NSUInteger insertAt = 0;
-    NSString *tpl = nil;
-    for (NSUInteger i = 0; i < vals.count; i++) {
-        double d = hz_value_of(vals[i]);
-        if (d < 99.5) insertAt = i + 1;
-        if (d > 119.5 && d < 120.5 && [titles isKindOfClass:[NSArray class]] && i < titles.count) {
-            tpl = titles[i];
-        }
-    }
-    if (!tpl && [titles isKindOfClass:[NSArray class]] && titles.count == vals.count &&
-        insertAt > 0 && insertAt - 1 < titles.count) {
-        tpl = titles[insertAt - 1];
-    }
+    if (has90 && has100) return NO;
 
     NSMutableArray *nv = [vals mutableCopy];
-    id proto = vals.firstObject;
-    if ([proto isKindOfClass:[NSNumber class]])      [nv insertObject:@100 atIndex:insertAt];
-    else if ([proto isKindOfClass:[NSString class]]) [nv insertObject:@"100" atIndex:insertAt];
-    else                                             [nv insertObject:@100 atIndex:insertAt];
+    BOOL hasTitles = ([titles isKindOfClass:[NSArray class]] && titles.count == vals.count);
+    NSMutableArray *nt = hasTitles ? [titles mutableCopy] : nil;
 
-    NSMutableArray *nt = nil;
-    if ([titles isKindOfClass:[NSArray class]] && titles.count == vals.count) {
-        nt = [titles mutableCopy];
-        NSString *t100 = nil;
-        if ([tpl isKindOfClass:[NSString class]]) {
-            t100 = [tpl stringByReplacingOccurrencesOfString:@"120" withString:@"100"];
+    // 找 120 那一档的标题做模板
+    NSString *tpl = nil;
+    if (hasTitles) {
+        for (NSUInteger i = 0; i < vals.count; i++) {
+            double d = hz_value_of(vals[i]);
+            if (d > 119.5 && d < 120.5) { tpl = titles[i]; break; }
         }
-        if (![t100 containsString:@"100"]) t100 = @"100 Hz";
-        [nt insertObject:t100 atIndex:insertAt];
+    }
+
+    for (int hz = 90; hz <= 100; hz += 10) {
+        if (hz == 90 && has90) continue;
+        if (hz == 100 && has100) continue;
+
+        // 插到最后一个小于该档位的值后面，保持递增
+        NSUInteger at = 0;
+        for (NSUInteger i = 0; i < nv.count; i++) {
+            if (hz_value_of(nv[i]) < (double)hz - 0.5) at = i + 1;
+        }
+
+        id proto = nv.firstObject;
+        if ([proto isKindOfClass:[NSString class]]) {
+            [nv insertObject:[NSString stringWithFormat:@"%d", hz] atIndex:at];
+        } else {
+            [nv insertObject:@(hz) atIndex:at];
+        }
+        if (nt) [nt insertObject:hz_title_for(tpl, hz) atIndex:at];
+
+        NSLog(@"[HzExt] 插入 %dHz 到位置 %lu", hz, (unsigned long)at);
     }
 
     *outVals = nv;
     *outTitles = nt;
-    NSLog(@"[Hz100] 100 档插入位置 %lu，values=%@", (unsigned long)insertAt, nv);
+    NSLog(@"[HzExt] 帧率列表 -> %@", nv);
     return YES;
 }
 
@@ -370,7 +390,9 @@ static void hz_set_pref(id self, SEL _cmd, id value, id spec,
                         void (*orig)(id, SEL, id, id)) {
     if (hz_is_target_list(spec, self)) {
         double d = hz_value_of(value);
-        int cap = (d > 99.5 && d < 100.5) ? 100 : 0;
+        int cap = 0;
+        if (d > 89.5 && d < 90.5) cap = 90;
+        else if (d > 99.5 && d < 100.5) cap = 100;
         hz_write_cap(cap);
         gCap = cap;
         hz_broadcast();
@@ -398,29 +420,29 @@ static void hz_install_panel_hooks(void) {
     IMP old = NULL;
     if (specC && hz_hook_own(specC, @selector(setValues:titles:), (IMP)hk_setvals_spec, &old)) {
         o_setvals_spec = (void (*)(id, SEL, id, id))old;
-        NSLog(@"[Hz100] hooked PSSpecifier setValues:titles:");
+        NSLog(@"[HzExt] hooked PSSpecifier setValues:titles:");
     }
     if (ps && hz_hook_own(ps, specs, (IMP)hk_specs_ps, &old)) {
         o_specs_ps = (SpecsIMP)old;
-        NSLog(@"[Hz100] hooked PSListController specifiers");
+        NSLog(@"[HzExt] hooked PSListController specifiers");
     }
     if (li && hz_hook_own(li, specs, (IMP)hk_specs_li, &old)) {
         o_specs_li = (SpecsIMP)old;
-        NSLog(@"[Hz100] hooked PSListItemsController specifiers");
+        NSLog(@"[HzExt] hooked PSListItemsController specifiers");
     }
 
     if (ps && hz_hook_own(ps, setpref, (IMP)hk_setpref_ps, &old)) {
         o_setpref_ps = (void (*)(id, SEL, id, id))old;
-        NSLog(@"[Hz100] hooked PSListController setPreferenceValue:");
+        NSLog(@"[HzExt] hooked PSListController setPreferenceValue:");
     }
     if (li && hz_hook_own(li, setpref, (IMP)hk_setpref_li, &old)) {
         o_setpref_li = (void (*)(id, SEL, id, id))old;
-        NSLog(@"[Hz100] hooked PSListItemsController setPreferenceValue:");
+        NSLog(@"[HzExt] hooked PSListItemsController setPreferenceValue:");
     }
 
     if (li && hz_hook_own(li, @selector(setSpecifier:), (IMP)hk_setspec_li, &old)) {
         o_setspec_li = (void (*)(id, SEL, id))old;
-        NSLog(@"[Hz100] hooked PSListItemsController setSpecifier:");
+        NSLog(@"[HzExt] hooked PSListItemsController setSpecifier:");
     }
 
     hz_try_hook_panel();
@@ -438,11 +460,11 @@ static void hz_try_hook_panel(void) {
     IMP old = NULL;
     if (hz_hook_own(panel, @selector(specifiers), (IMP)hk_specs_panel, &old)) {
         o_specs_panel = (SpecsIMP)old;
-        NSLog(@"[Hz100] hooked %@ specifiers", kPanelCls);
+        NSLog(@"[HzExt] hooked %@ specifiers", kPanelCls);
     }
     if (hz_hook_own(panel, @selector(setPreferenceValue:specifier:), (IMP)hk_setpref_panel, &old)) {
         o_setpref_panel = (void (*)(id, SEL, id, id))old;
-        NSLog(@"[Hz100] hooked %@ setPreferenceValue:", kPanelCls);
+        NSLog(@"[HzExt] hooked %@ setPreferenceValue:", kPanelCls);
     }
 }
 
@@ -472,6 +494,6 @@ static void hz_init(void) {
         } else {
             hz_install_frame_hooks();
         }
-        NSLog(@"[Hz100] loaded in %@ (cap=%d)", NSProcessInfo.processInfo.processName, gCap);
+        NSLog(@"[HzExt] loaded in %@ (cap=%d)", NSProcessInfo.processInfo.processName, gCap);
     }
 }
