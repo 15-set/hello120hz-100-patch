@@ -1,12 +1,12 @@
 # 直接调用 Xcode 的 clang 构建（不需要 Theos，也不链接 libsubstrate）。
 # 在 macOS 上执行：make
 #
-# 产物：build/0aaa90hz.dylib（arm64 + arm64e，已做 ad-hoc 签名）
+# 产物：build/0aaa100hz.dylib（arm64 + arm64e，已做 ad-hoc 签名）
 
 SDK   := $(shell xcrun --sdk iphoneos --show-sdk-path)
 CC    := xcrun --sdk iphoneos clang
 IOS   := 15.0
-NAME  := 0aaa90hz
+NAME  := 0aaa100hz
 DYLIB := build/$(NAME).dylib
 
 CFLAGS := -isysroot "$(SDK)" -dynamiclib -fobjc-arc -O2 \

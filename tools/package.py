@@ -2,12 +2,12 @@
 """最小 deb 打包器（不依赖 dpkg-deb / fakeroot，Windows/macOS/Linux 均可运行）。
 
 用法：
-    python3 tools/package.py --dylib build/0aaa90hz.dylib \
-        --out dist/com.king.hz90_1.0.0_iphoneos-arm.deb
+    python3 tools/package.py --dylib build/0aaa100hz.dylib \
+        --out dist/com.king.hz100_1.0.0_iphoneos-arm.deb
 
 产物结构：
-    /Library/MobileSubstrate/DynamicLibraries/0aaa90hz.dylib
-    /Library/MobileSubstrate/DynamicLibraries/0aaa90hz.plist   (来自 layout/)
+    /Library/MobileSubstrate/DynamicLibraries/0aaa100hz.dylib
+    /Library/MobileSubstrate/DynamicLibraries/0aaa100hz.plist   (来自 layout/)
     DEBIAN/{control,postinst,postrm}
 """
 
@@ -87,7 +87,7 @@ def make_deb(layout, debian, dylib, out_path, version, dylib_name):
     if not os.path.isfile(dylib):
         sys.exit("找不到 dylib: %s" % dylib)
 
-    stage = tempfile.mkdtemp(prefix="hz90-deb-")
+    stage = tempfile.mkdtemp(prefix="hz100-deb-")
     try:
         payload = os.path.join(stage, "payload")
         shutil.copytree(layout, payload)
@@ -140,7 +140,7 @@ def main():
     ap.add_argument("--layout", default="layout")
     ap.add_argument("--debian", default="debian")
     ap.add_argument("--dylib", required=True)
-    ap.add_argument("--dylib-name", default="0aaa90hz.dylib")
+    ap.add_argument("--dylib-name", default="0aaa100hz.dylib")
     ap.add_argument("--version", default="1.0.0")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()

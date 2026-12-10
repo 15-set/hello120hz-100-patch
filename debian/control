@@ -1,8 +1,8 @@
-Package: com.king.hz90
-Name: Hello 120Hz 90Hz 扩展
+Package: com.king.hz100
+Name: Hello 120Hz 100Hz 扩展
 Version: 1.0.0
 Architecture: iphoneos-arm
-Description: 在原插件「优选帧率」列表中追加 90Hz 档位，选择后屏幕刷新率上限为 90Hz。不修改原插件任何文件，可独立安装与卸载。
+Description: 在原插件「优选帧率」列表中追加 100Hz 档位，选择后屏幕刷新率上限为 100Hz。不修改原插件任何文件，可独立安装与卸载。
 Maintainer: king
 Author: king
 Section: Tweaks
