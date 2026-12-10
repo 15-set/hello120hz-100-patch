@@ -10,6 +10,7 @@
 //   SpringBoard/backboardd/replayd -> 钳制 PreferredFrameRateRange 上限
 
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>

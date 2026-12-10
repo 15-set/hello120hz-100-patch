@@ -27,7 +27,7 @@
 
 ## 构建
 
-需要 macOS + Xcode（含 iPhoneOS SDK）+ `ldid`（`brew install ldid`）。
+需要 macOS + Xcode（含 iPhoneOS SDK）。签名优先用 `ldid`，没有则自动改用系统自带的 `codesign` 做 ad-hoc 签名。
 
 ```bash
 make          # 产出 build/0aaa90hz.dylib（arm64 + arm64e）

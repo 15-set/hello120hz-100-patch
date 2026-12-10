@@ -15,9 +15,6 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
-      - name: 安装 ldid
-        run: brew install ldid
-
       - name: 编译
         run: make
 
@@ -27,6 +24,7 @@ jobs:
           file build/0aaa90hz.dylib
           lipo -info build/0aaa90hz.dylib
           otool -L build/0aaa90hz.dylib
+          codesign -dv build/0aaa90hz.dylib 2>&1 || true
           plutil -lint layout/Library/MobileSubstrate/DynamicLibraries/0aaa90hz.plist
 
       - name: 打包 deb
