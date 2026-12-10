@@ -1,0 +1,7 @@
+#!/bin/sh
+
+# 卸载后让 Preferences / SpringBoard 释放已加载的模块
+killall -9 Preferences 2>/dev/null
+killall -9 SpringBoard 2>/dev/null
+
+exit 0

@@ -1,0 +1,6 @@
+#!/bin/sh
+
+# 让设置面板下次打开时重新加载（不强制关闭 SpringBoard）
+killall -9 Preferences 2>/dev/null
+
+exit 0

@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 显示工具链
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: 安装 ldid
+        run: brew install ldid
+
+      - name: 编译
+        run: make
+
+      - name: 检查 Mach-O
+        run: |
+          set -euo pipefail
+          file build/0aaa90hz.dylib
+          lipo -info build/0aaa90hz.dylib
+          otool -L build/0aaa90hz.dylib
+          plutil -lint layout/Library/MobileSubstrate/DynamicLibraries/0aaa90hz.plist
+
+      - name: 打包 deb
+        run: |
+          set -euo pipefail
+          python3 tools/package.py \
+            --dylib build/0aaa90hz.dylib \
+            --out dist/com.king.hz90_1.0.0_iphoneos-arm.deb
+
+      - name: 检查 deb
+        run: |
+          set -euo pipefail
+          ar -t dist/com.king.hz90_1.0.0_iphoneos-arm.deb
+          ar -p dist/com.king.hz90_1.0.0_iphoneos-arm.deb data.tar.gz | tar -tzf -
+          ar -p dist/com.king.hz90_1.0.0_iphoneos-arm.deb control.tar.gz | tar -xzOf - ./control
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: com.king.hz90_1.0.0
+          path: |
+            dist/*.deb
+            build/0aaa90hz.dylib
