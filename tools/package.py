@@ -72,8 +72,7 @@ def walk_entries(root):
 
 
 def ar_write(out, name, data):
-    if not name.endswith("/"):
-        name += "/"
+    # 成员名不加结尾 '/'（BSD ar 会把它当文件名导致解包失败），用空格补齐
     header = "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n".format(
         name, "0", "0", "0", "100644", str(len(data)))
     if len(header) != 60:

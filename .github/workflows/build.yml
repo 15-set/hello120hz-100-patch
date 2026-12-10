@@ -37,12 +37,27 @@ jobs:
       - name: 检查 deb
         run: |
           set -euo pipefail
-          ar -t dist/com.king.hz90_1.0.0_iphoneos-arm.deb
-          rm -rf verify && mkdir -p verify
-          cd verify
-          ar -x ../dist/com.king.hz90_1.0.0_iphoneos-arm.deb
-          tar -tzf data.tar.gz
-          tar -xzOf control.tar.gz ./control
+          python3 - <<'PY'
+          import gzip, io, tarfile
+          deb = "dist/com.king.hz90_1.0.0_iphoneos-arm.deb"
+          b = open(deb, "rb").read()
+          assert b[:8] == b"!<arch>\n", "不是 ar 归档"
+          pos, members = 8, {}
+          while pos + 60 <= len(b):
+              h = b[pos:pos + 60]
+              name = h[:16].decode().strip().rstrip("/")
+              size = int(h[48:58].decode().strip())
+              start = pos + 60
+              members[name] = b[start:start + size]
+              pos = start + size + (size % 2)
+          assert list(members)[:3] == ["debian-binary", "control.tar.gz", "data.tar.gz"], list(members)
+          ctrl = tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["control.tar.gz"])))
+          data = tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["data.tar.gz"])))
+          print("control:", [m.name for m in ctrl.getmembers()])
+          print("data:", [(m.name, oct(m.mode)) for m in data.getmembers()])
+          print(ctrl.extractfile("./control").read().decode())
+          print("deb OK")
+          PY
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
