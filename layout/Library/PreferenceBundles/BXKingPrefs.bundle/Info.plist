@@ -3,23 +3,19 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>zh_CN</string>
+	<string>English</string>
 	<key>CFBundleExecutable</key>
 	<string>BXKingPrefs</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.colorblack.bottomx.prefs</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>全局返回</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.21</string>
-	<key>CFBundleSignature</key>
-	<string>????</string>
+	<string>0.4.23</string>
 	<key>CFBundleVersion</key>
-	<string>0.4.21</string>
+	<string>1</string>
 	<key>NSPrincipalClass</key>
 	<string>BXKingRootController</string>
 </dict>
