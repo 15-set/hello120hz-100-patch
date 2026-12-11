@@ -341,6 +341,23 @@ static BOOL BXIsSystemApp(void) {
  * dylib enforces its half here in-process. */
 static NSSet *BXBlockedSet(NSString *key) {
     NSMutableSet *out = [NSMutableSet set];
+    /* v75: 先用 CFPreferences 读（陌陌这类沙盒 App 里 NSUserDefaults 的
+     * persistentDomain 会返回空，但 CFPreferencesCopyAppValue 正常 —— 日志里
+     * 陌陌 global=0 而 Spotlight global=10 就是这个原因）。 */
+    if ([key isKindOfClass:[NSString class]]) {
+        CFStringRef cfKey = CFStringCreateWithCString(NULL, key.UTF8String, kCFStringEncodingUTF8);
+        CFStringRef cfDom = CFStringCreateWithCString(NULL, kBXDomain.UTF8String, kCFStringEncodingUTF8);
+        if (cfKey && cfDom) {
+            CFPropertyListRef v = CFPreferencesCopyAppValue(cfKey, cfDom);
+            if (v) {
+                if (CFGetTypeID(v) == CFArrayGetTypeID())
+                    [out addObjectsFromArray:(__bridge NSArray *)v];
+                CFRelease(v);
+            }
+            CFRelease(cfKey);
+            CFRelease(cfDom);
+        }
+    }
     NSDictionary *d = [[NSUserDefaults standardUserDefaults] persistentDomainForName:kBXDomain];
     id raw = d[key];
     if ([raw isKindOfClass:[NSArray class]]) [out addObjectsFromArray:(NSArray *)raw];
@@ -2364,13 +2381,89 @@ static BOOL BXBlockedAtLaunch(NSString *bid) {
     return NO;
 }
 
+/* v75: 设置 App 是沙盒进程，LS 只给它一小部分 App、磁盘目录也读不到，
+ * 所以黑名单页永远只有几个 App。这里由 SpringBoard（不沙盒）把完整 App
+ * 清单写进 com.colorblack.bottomx.applist 偏好域，设置页直接读这份清单。 */
+static void BXPublishAppList(void) {
+    @autoreleasepool {
+        NSMutableDictionary *byId = [NSMutableDictionary dictionary];
+        @try {
+            Class wsClass = objc_getClass("LSApplicationWorkspace");
+            id ws = wsClass ? ((id (*)(id, SEL))objc_msgSend)((id)wsClass,
+                                                              sel_registerName("defaultWorkspace")) : nil;
+            NSMutableArray *all = [NSMutableArray array];
+            for (NSString *selName in @[@"allApplications", @"allInstalledApplications"]) {
+                SEL s = sel_registerName(selName.UTF8String);
+                if (!ws || ![ws respondsToSelector:s]) continue;
+                id a = ((id (*)(id, SEL))objc_msgSend)(ws, s);
+                if ([a isKindOfClass:[NSArray class]]) [all addObjectsFromArray:(NSArray *)a];
+            }
+            for (id app in all) {
+                @try {
+                    NSString *bid = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+                    if (![bid isKindOfClass:[NSString class]] || !bid.length) continue;
+                    NSString *name = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("localizedName"));
+                    if (![name isKindOfClass:[NSString class]] || !name.length) name = bid;
+                    if (!byId[bid]) byId[bid] = @{ @"id": bid, @"name": name };
+                } @catch (NSException *e) { /* ignore */ }
+            }
+        } @catch (NSException *e) { /* ignore */ }
+
+        NSArray *roots = @[
+            @"/var/containers/Bundle/Application",
+            @"/private/var/containers/Bundle/Application",
+            @"/Applications",
+            @"/var/jb/Applications",
+            @"/var/jb/var/containers/Bundle/Application",
+        ];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *root in roots) {
+            NSArray *children = [fm contentsOfDirectoryAtPath:root error:nil];
+            for (NSString *child in children) {
+                if ([child hasPrefix:@"."]) continue;
+                NSString *childPath = [root stringByAppendingPathComponent:child];
+                NSMutableArray *apps = [NSMutableArray array];
+                if ([child hasSuffix:@".app"]) [apps addObject:childPath];
+                else {
+                    for (NSString *n in [fm contentsOfDirectoryAtPath:childPath error:nil])
+                        if ([n hasSuffix:@".app"])
+                            [apps addObject:[childPath stringByAppendingPathComponent:n]];
+                }
+                for (NSString *appPath in apps) {
+                    @try {
+                        NSDictionary *info = [[NSBundle bundleWithPath:appPath] infoDictionary];
+                        NSString *bid = info[@"CFBundleIdentifier"];
+                        if (![bid isKindOfClass:[NSString class]] || !bid.length || byId[bid]) continue;
+                        NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: bid;
+                        if (![name isKindOfClass:[NSString class]] || !name.length) name = bid;
+                        byId[bid] = @{ @"id": bid, @"name": name };
+                    } @catch (NSException *e) { /* ignore */ }
+                }
+            }
+        }
+
+        NSMutableArray *arr = [[byId allValues] mutableCopy];
+        [arr sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"name"] caseInsensitiveCompare:b[@"name"]];
+        }];
+        CFPreferencesSetAppValue(CFSTR("apps"), (__bridge CFPropertyListRef)arr,
+                                 CFSTR("com.colorblack.bottomx.applist"));
+        CFPreferencesAppSynchronize(CFSTR("com.colorblack.bottomx.applist"));
+        BXLog(@"v75: published app list count=%lu", (unsigned long)arr.count);
+    }
+}
+
 __attribute__((constructor)) static void BXInit(void) {
     @autoreleasepool {
         /* v71: load the whole preference snapshot ONCE at process start. All
          * later gesture-path reads use the in-memory copy. */
         BXRefreshPrefsCache();
         NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
-        if ([bid isEqualToString:@"com.apple.springboard"]) return;
+        if ([bid isEqualToString:@"com.apple.springboard"]) {
+            /* v75: 桌面进程负责把完整 App 清单写给设置页（沙盒读不全）。 */
+            BXPublishAppList();
+            return;
+        }
 
         /* v73: 黑名单 App 冷启动直接退出（在所有 hook 之前）。 */
         if (BXBlockedAtLaunch(bid)) {
