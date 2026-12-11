@@ -8,6 +8,8 @@ NAME  := 0aaa100hz
 DYLIB := build/$(NAME).dylib
 SRC   := Tweak.xm BXAppListHook.xm
 STUBS := stubs
+BUNDLE := build/BXKingPrefs
+PFILES := prefs/BXKingPrefs.m
 
 CFLAGS := -isysroot "$(SDK)" -dynamiclib -fobjc-arc -fblocks -O2 \
           -x objective-c++ -std=c++17 -I$(STUBS) \
@@ -17,9 +19,6 @@ CFLAGS := -isysroot "$(SDK)" -dynamiclib -fobjc-arc -fblocks -O2 \
           -framework UIKit -framework QuartzCore
 
 all: $(DYLIB) $(BUNDLE)
-
-BUNDLE := build/BXKingPrefs
-PFILES := prefs/BXKingPrefs.m
 
 build/BXKingPrefs-arm64: $(PFILES) $(wildcard $(STUBS)/Preferences/*.h)
 	@mkdir -p build
