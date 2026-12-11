@@ -480,7 +480,7 @@ static NSArray *BXALBuildSpecs(id ctrl) {
     NSMutableArray *specs = [NSMutableArray array];
     PSSpecifier *group = [PSSpecifier groupSpecifierWithName:
                           [NSString stringWithFormat:@"全部应用（%lu）", (unsigned long)apps.count]];
-    [group setProperty:@"打开开关 = 该 App 不启用返回手势（全局 + 右侧边缘都关闭，冷启动也不加载插件）。"
+    [group setProperty:@"打开开关 = 该 App 不启用返回手势（冷启动也不加载插件）。可用上方搜索框输入名称或 Bundle ID。"
                forKey:@"footerText"];
     [specs addObject:group];
 
@@ -493,10 +493,7 @@ static NSArray *BXALBuildSpecs(id ctrl) {
             ![[bid lowercaseString] containsString:q]) {
             continue;
         }
-        BOOL on = [ids containsObject:bid];
-        NSString *label = [NSString stringWithFormat:@"%@%@  ·  %@",
-                           on ? @"\u2713 " : @"", name, bid];
-        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:label
+        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
                                                          target:ctrl
                                                             set:@selector(bxSetBlock:forSpecifier:)
                                                             get:@selector(bxGetBlock:)
@@ -765,10 +762,7 @@ static NSArray *BXALSelfSpecifiers(id me) {
         if (q.length > 0 &&
             ![[name lowercaseString] containsString:q] &&
             ![[bid lowercaseString] containsString:q]) continue;
-        BOOL on = [ids containsObject:bid];
-        NSString *label = [NSString stringWithFormat:@"%@%@  ·  %@",
-                           on ? @"\u2713 " : @"", name, bid];
-        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:label
+        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
                                                          target:me
                                                             set:@selector(bxSelfSet:forSpecifier:)
                                                             get:@selector(bxSelfGet:)
