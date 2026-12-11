@@ -13,6 +13,40 @@
 static NSString *const kDom = @"com.colorblack.bottomx";
 static NSString *const kAppsDom = @"com.colorblack.bottomx.applist";
 
+static BOOL BXBoolPref(NSString *key, BOOL def) {
+    CFPropertyListRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
+                                                    (__bridge CFStringRef)kDom);
+    BOOL r = def;
+    if (v) {
+        if (CFGetTypeID(v) == CFBooleanGetTypeID()) r = CFBooleanGetValue((CFBooleanRef)v);
+        else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+            int32_t n = 0;
+            if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt32Type, &n)) r = n != 0;
+        }
+        CFRelease(v);
+    }
+    if (!v) {
+        id raw = [[NSUserDefaults standardUserDefaults] persistentDomainForName:kDom][key];
+        if ([raw isKindOfClass:[NSNumber class]]) r = [raw boolValue];
+    }
+    return r;
+}
+
+static void BXSetBoolPref(NSString *key, BOOL value) {
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                             value ? kCFBooleanTrue : kCFBooleanFalse,
+                             (__bridge CFStringRef)kDom);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)kDom);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *d = [[ud persistentDomainForName:kDom] mutableCopy] ?: [NSMutableDictionary dictionary];
+    d[key] = @(value);
+    [ud setPersistentDomain:d forName:kDom];
+    [ud synchronize];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         CFSTR("com.colorblack.bottomx.settings.changed"),
+                                         NULL, NULL, YES);
+}
+
 static NSArray *BXBlockedIDs(void) {
     NSMutableArray *out = [NSMutableArray array];
     CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("GlobalBlockedApps"),
@@ -102,11 +136,79 @@ static NSArray *BXAllApps(void) {
     }];
 }
 
-/* 根页面：只声明类，specifiers 交给 PSListController 读本 bundle 的 Root.plist */
+/* 根页面：specifiers 自己构建（不依赖 PSListController 的 Root.plist 懒加载，
+ * 上一版交给系统自动读 plist 结果就是一片白板）。 */
 @interface BXKingRootController : PSListController
 @end
 
-@implementation BXKingRootController
+@implementation BXKingRootController {
+    NSArray *_bxSpecs;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"全局返回";
+}
+
+- (NSArray *)specifiers {
+    if (_bxSpecs) return _bxSpecs;
+    NSMutableArray *specs = [NSMutableArray array];
+
+    PSSpecifier *g1 = [PSSpecifier groupSpecifierWithName:@"返回手势"];
+    [g1 setProperty:@"右侧边缘左滑、或在屏幕任意位置从左往右滑动，都等同于点一下小白条：逐级返回上一级，一次手势只退一级。列表上滚动不会误触发返回。"
+            forKey:@"footerText"];
+    [specs addObject:g1];
+
+    PSSpecifier *edge = [PSSpecifier preferenceSpecifierNamed:@"右侧边缘左滑返回"
+                                                       target:self
+                                                          set:@selector(bxSetSwitch:forSpecifier:)
+                                                          get:@selector(bxGetSwitch:)
+                                                       detail:nil
+                                                         cell:PSSwitchCell
+                                                         edit:nil];
+    [edge setProperty:@"EdgeSwipeBackEnabled" forKey:@"key"];
+    [specs addObject:edge];
+
+    PSSpecifier *glob = [PSSpecifier preferenceSpecifierNamed:@"全局返回"
+                                                       target:self
+                                                          set:@selector(bxSetSwitch:forSpecifier:)
+                                                          get:@selector(bxGetSwitch:)
+                                                       detail:nil
+                                                         cell:PSSwitchCell
+                                                         edit:nil];
+    [glob setProperty:@"GlobalSwipeBackEnabled" forKey:@"key"];
+    [specs addObject:glob];
+
+    PSSpecifier *g2 = [PSSpecifier groupSpecifierWithName:@"应用列表"];
+    [g2 setProperty:@"黑名单：打开的 App 冷启动不加载本插件（等同未注入），开关实时生效，注销或杀后台重开彻底生效。"
+            forKey:@"footerText"];
+    [specs addObject:g2];
+
+    Class listCls = NSClassFromString(@"BXKingAppListController");
+    if (listCls) {
+        PSSpecifier *link = [PSSpecifier preferenceSpecifierNamed:@"黑名单 App（不作用于勾选）"
+                                                          target:self
+                                                             set:NULL
+                                                             get:NULL
+                                                          detail:listCls
+                                                            cell:PSLinkCell
+                                                            edit:nil];
+        [specs addObject:link];
+    }
+
+    _bxSpecs = specs;
+    return _bxSpecs;
+}
+
+- (id)bxGetSwitch:(PSSpecifier *)sp {
+    NSString *key = [sp propertyForKey:@"key"] ?: @"";
+    return @(BXBoolPref(key, YES));
+}
+
+- (void)bxSetSwitch:(NSNumber *)val forSpecifier:(PSSpecifier *)sp {
+    NSString *key = [sp propertyForKey:@"key"] ?: @"";
+    if (key.length) BXSetBoolPref(key, [val boolValue]);
+}
 @end
 
 /* 黑名单页 */
