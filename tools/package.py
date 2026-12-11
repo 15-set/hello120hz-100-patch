@@ -66,7 +66,7 @@ def walk_entries(root):
         for f in files:
             p = os.path.join(cur, f)
             arc = "./" + os.path.relpath(p, root).replace(os.sep, "/")
-            mode = 0o755 if (f.endswith(".dylib") or f == "BXKingPrefs") else 0o644
+            mode = 0o755 if (f.endswith(".dylib") or f == "Bottom-xPrefs") else 0o644
             out.append((arc, p, mode, False))
     return out
 
@@ -102,11 +102,11 @@ def make_deb(layout, debian, dylib, out_path, version, dylib_name):
         if not os.path.isfile(plist):
             sys.exit("layout 里缺少过滤器 plist: %s" % plist)
 
-        bundle_bin = os.path.join("build", "BXKingPrefs")
+        bundle_bin = os.path.join("build", "Bottom-xPrefs")
         if os.path.isfile(bundle_bin):
-            bdir = os.path.join(payload, "Library/PreferenceBundles/BXKingPrefs.bundle")
+            bdir = os.path.join(payload, "Library/PreferenceBundles/Bottom-xPrefs.bundle")
             os.makedirs(bdir, exist_ok=True)
-            bdst = os.path.join(bdir, "BXKingPrefs")
+            bdst = os.path.join(bdir, "Bottom-xPrefs")
             shutil.copy2(bundle_bin, bdst)
             os.chmod(bdst, 0o755)
 
