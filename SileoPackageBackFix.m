@@ -3,7 +3,7 @@
 #import <objc/runtime.h>
 
 /* 仅作为 0.4.16 的附加补丁在 Sileo 进程加载。原 BXEdgeSwipeBack.dylib
- * 不替换；这里只接管 PackageCollectionViewCell 中部的左→右返回。 */
+ * 不替换；只在可见的插件包列表页接管左右边缘之间区域的左→右返回。 */
 
 static const CGFloat kBXSLeftBand = 24.0;
 static const CGFloat kBXSRightBand = 56.0;
@@ -23,15 +23,20 @@ static BOOL BXSIsSileo(void) {
     return yes;
 }
 
-static BOOL BXSPackageCellInChain(UIView *view) {
-    UIView *v = view;
-    NSInteger depth = 0;
-    while (v && depth++ < 14) {
-        if ([NSStringFromClass([v class]) rangeOfString:@"PackageCollectionViewCell"].location != NSNotFound)
-            return YES;
-        v = [v superview];
+static BOOL BXSVisiblePackageCell(UIView *view, NSInteger depth) {
+    if (!view || depth > 40 || view.hidden || view.alpha < 0.01) return NO;
+    if (view.window &&
+        [NSStringFromClass([view class]) rangeOfString:@"PackageCollectionViewCell"].location != NSNotFound)
+        return YES;
+    for (UIView *sub in view.subviews) {
+        if (BXSVisiblePackageCell(sub, depth + 1)) return YES;
     }
     return NO;
+}
+
+static BOOL BXSIsPackageListPage(UIView *view) {
+    UIView *root = view.window ?: view;
+    return BXSVisiblePackageCell(root, 0);
 }
 
 static UIView *BXSHitView(UIView *root, CGPoint point) {
@@ -43,7 +48,9 @@ static BOOL BXSMiddlePackagePoint(UIView *view, CGPoint p) {
     if (!view || CGRectGetWidth(view.bounds) < 80.0) return NO;
     CGFloat width = CGRectGetWidth(view.bounds);
     if (p.x < kBXSLeftBand || p.x >= width - kBXSRightBand) return NO;
-    return BXSPackageCellInChain(BXSHitView(view, p));
+    /* 只判定当前是不是这个插件包列表页；命中后整个中部区域都可用，
+     * 不要求手指必须落在单元格或文字上。 */
+    return BXSIsPackageListPage(view);
 }
 
 static BOOL BXSMiddlePackageTouch(UIGestureRecognizer *recognizer) {
@@ -139,7 +146,7 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
      * 这样文字、标题和单元格空白上的第一次滑动就不会被随机抢占。 */
     UIView *hit = BXSHitView(root, point);
     NSInteger depth = 0;
-    for (UIView *v = hit; v && depth++ < 14; v = v.superview) {
+    for (UIView *v = hit; v && depth++ < 24; v = v.superview) {
         for (UIGestureRecognizer *other in v.gestureRecognizers ?: @[]) {
             if (other == gestureRecognizer ||
                 ![other isKindOfClass:[UIPanGestureRecognizer class]]) continue;
@@ -156,6 +163,10 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
     if (!BXSMiddlePackageTouch(gestureRecognizer)) return NO;
     UIView *view = gestureRecognizer.view;
     CGPoint p = [(UIPanGestureRecognizer *)gestureRecognizer locationInView:view];
+    CGPoint velocity = [(UIPanGestureRecognizer *)gestureRecognizer velocityInView:view];
+    /* 明显垂直滚动或反向横滑直接失败，把触摸还给列表；其余右滑由本补丁优先判断。 */
+    if (velocity.x < -10.0 ||
+        (fabs(velocity.y) > fabs(velocity.x) * 1.6 && fabs(velocity.y) > 30.0)) return NO;
     if (!BXSNavigationAtPoint(view, p)) return NO;
     objc_setAssociatedObject(gestureRecognizer, &kBXSConsumedKey, nil,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -166,7 +177,6 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
         shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     if (![other isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
     UIView *view = other.view;
-    if (!BXSPackageCellInChain(view)) return YES;
     if ([view isKindOfClass:[UIScrollView class]] &&
         other == [(UIScrollView *)view panGestureRecognizer]) return YES;
 
@@ -193,8 +203,8 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
     CGPoint v = [pan velocityInView:pan.view];
     BOOL horizontal = fabs(t.y) <= fabs(t.x) * 1.35 + 8.0;
     BOOL enough = state == UIGestureRecognizerStateChanged
-        ? (t.x >= 26.0)
-        : (t.x >= 23.0 && (t.x >= 43.0 || v.x >= 176.0));
+        ? (t.x >= 22.0)
+        : (t.x >= 20.0 && (t.x >= 38.0 || v.x >= 160.0));
     if (!horizontal || !enough) return;
 
     objc_setAssociatedObject(pan, &kBXSConsumedKey, @YES,
