@@ -4,16 +4,18 @@
 <dict>
 	<key>entry</key>
 	<dict>
-		<key>Bundle</key>
-		<string>BXKingPrefs.bundle</string>
-		<key>title</key>
+		<key>bundle</key>
+		<string>BXKingPrefs</string>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>detail</key>
+		<string>BXKingRootController</string>
+		<key>icon</key>
+		<string>icon.png</string>
+		<key>isController</key>
+		<true/>
+		<key>label</key>
 		<string>全局返回</string>
 	</dict>
-	<key>bundles</key>
-	<array>
-		<string>BXKingPrefs.bundle</string>
-	</array>
-	<key>title</key>
-	<string>全局返回</string>
 </dict>
 </plist>
