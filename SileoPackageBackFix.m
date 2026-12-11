@@ -3,7 +3,7 @@
 #import <objc/runtime.h>
 
 /* 仅作为 0.4.16 的附加补丁在 Sileo 进程加载。原 BXEdgeSwipeBack.dylib
- * 不替换；只在可见的插件包列表页接管左右边缘之间区域的左→右返回。 */
+ * 不替换；只接管软件源分类的第三级插件列表页中部左→右返回。 */
 
 static const CGFloat kBXSLeftBand = 24.0;
 static const CGFloat kBXSRightBand = 56.0;
@@ -23,20 +23,16 @@ static BOOL BXSIsSileo(void) {
     return yes;
 }
 
-static BOOL BXSVisiblePackageCell(UIView *view, NSInteger depth) {
+static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point);
+
+static BOOL BXSVisibleListCell(UIView *view, NSInteger depth) {
     if (!view || depth > 40 || view.hidden || view.alpha < 0.01) return NO;
-    if (view.window &&
-        [NSStringFromClass([view class]) rangeOfString:@"PackageCollectionViewCell"].location != NSNotFound)
-        return YES;
+    if (view.window && ([view isKindOfClass:[UICollectionViewCell class]] ||
+                        [view isKindOfClass:[UITableViewCell class]])) return YES;
     for (UIView *sub in view.subviews) {
-        if (BXSVisiblePackageCell(sub, depth + 1)) return YES;
+        if (BXSVisibleListCell(sub, depth + 1)) return YES;
     }
     return NO;
-}
-
-static BOOL BXSIsPackageListPage(UIView *view) {
-    UIView *root = view.window ?: view;
-    return BXSVisiblePackageCell(root, 0);
 }
 
 static UIView *BXSHitView(UIView *root, CGPoint point) {
@@ -48,9 +44,12 @@ static BOOL BXSMiddlePackagePoint(UIView *view, CGPoint p) {
     if (!view || CGRectGetWidth(view.bounds) < 80.0) return NO;
     CGFloat width = CGRectGetWidth(view.bounds);
     if (p.x < kBXSLeftBand || p.x >= width - kBXSRightBand) return NO;
-    /* 只判定当前是不是这个插件包列表页；命中后整个中部区域都可用，
-     * 不要求手指必须落在单元格或文字上。 */
-    return BXSIsPackageListPage(view);
+    UIView *root = view.window ?: view;
+    if (!BXSVisibleListCell(root, 0)) return NO;
+    /* 软件源=1、源详情=2、分类插件列表=3。只接管这个第三页，
+     * 不再猜测具体单元格类名；第二页和插件详情页均不走本补丁。 */
+    UINavigationController *nav = BXSNavigationAtPoint(view, p);
+    return nav && nav.viewControllers.count == 3;
 }
 
 static BOOL BXSMiddlePackageTouch(UIGestureRecognizer *recognizer) {
@@ -148,8 +147,10 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
     NSInteger depth = 0;
     for (UIView *v = hit; v && depth++ < 24; v = v.superview) {
         for (UIGestureRecognizer *other in v.gestureRecognizers ?: @[]) {
-            if (other == gestureRecognizer ||
-                ![other isKindOfClass:[UIPanGestureRecognizer class]]) continue;
+            if (other == gestureRecognizer) continue;
+            BOOL competingSwipe = [other isKindOfClass:[UIPanGestureRecognizer class]] ||
+                                  [other isKindOfClass:[UISwipeGestureRecognizer class]];
+            if (!competingSwipe) continue;
             if ([v isKindOfClass:[UIScrollView class]] &&
                 other == [(UIScrollView *)v panGestureRecognizer]) continue;
             @try { [other requireGestureRecognizerToFail:gestureRecognizer]; }
