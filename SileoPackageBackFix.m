@@ -39,14 +39,18 @@ static UIView *BXSHitView(UIView *root, CGPoint point) {
     @catch (__unused NSException *e) { return nil; }
 }
 
-static BOOL BXSMiddlePackageTouch(UIGestureRecognizer *recognizer) {
-    if (![recognizer isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
-    UIView *view = [recognizer view];
+static BOOL BXSMiddlePackagePoint(UIView *view, CGPoint p) {
     if (!view || CGRectGetWidth(view.bounds) < 80.0) return NO;
-    CGPoint p = [(UIPanGestureRecognizer *)recognizer locationInView:view];
     CGFloat width = CGRectGetWidth(view.bounds);
     if (p.x < kBXSLeftBand || p.x >= width - kBXSRightBand) return NO;
     return BXSPackageCellInChain(BXSHitView(view, p));
+}
+
+static BOOL BXSMiddlePackageTouch(UIGestureRecognizer *recognizer) {
+    if (![recognizer isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
+    UIView *view = [recognizer view];
+    CGPoint p = [(UIPanGestureRecognizer *)recognizer locationInView:view];
+    return BXSMiddlePackagePoint(view, p);
 }
 
 static BOOL BXSPatchedOriginalShouldBegin(id self, SEL _cmd, UIGestureRecognizer *recognizer) {
@@ -123,6 +127,29 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
     static dispatch_once_t once;
     dispatch_once(&once, ^{ delegate = [[self alloc] init]; });
     return delegate;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    UIView *root = gestureRecognizer.view;
+    CGPoint point = [touch locationInView:root];
+    if (!BXSMiddlePackagePoint(root, point)) return NO;
+
+    /* 在触摸落下时就建立优先级，而不是等单元格 pan 已经 Began 后再禁用它。
+     * 这样文字、标题和单元格空白上的第一次滑动就不会被随机抢占。 */
+    UIView *hit = BXSHitView(root, point);
+    NSInteger depth = 0;
+    for (UIView *v = hit; v && depth++ < 14; v = v.superview) {
+        for (UIGestureRecognizer *other in v.gestureRecognizers ?: @[]) {
+            if (other == gestureRecognizer ||
+                ![other isKindOfClass:[UIPanGestureRecognizer class]]) continue;
+            if ([v isKindOfClass:[UIScrollView class]] &&
+                other == [(UIScrollView *)v panGestureRecognizer]) continue;
+            @try { [other requireGestureRecognizerToFail:gestureRecognizer]; }
+            @catch (__unused NSException *e) { }
+        }
+    }
+    return YES;
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
