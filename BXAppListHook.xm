@@ -24,6 +24,7 @@
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <Preferences/PSSpecifier.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -395,8 +396,35 @@ static NSArray *BXALScanBundleDirs(void) {
     return out;
 }
 
+/* v75: SpringBoard 发布的完整清单（沙盒里 LS 只给一部分 App）。 */
+static NSArray *BXALPublishedApps(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("apps"),
+                                                     CFSTR("com.colorblack.bottomx.applist"));
+    if (v) {
+        if (CFGetTypeID(v) == CFArrayGetTypeID()) {
+            for (id d in (__bridge NSArray *)v) {
+                if (![d isKindOfClass:[NSDictionary class]]) continue;
+                NSString *bid = d[@"id"];
+                NSString *name = d[@"name"];
+                if (![bid isKindOfClass:[NSString class]] || !bid.length) continue;
+                if (![name isKindOfClass:[NSString class]] || !name.length) name = bid;
+                [out addObject:@{ @"id": bid, @"name": name }];
+            }
+        }
+        CFRelease(v);
+    }
+    return out;
+}
+
 static NSArray *BXALInstalledApps(void) {
     NSMutableDictionary *byId = [NSMutableDictionary dictionary];
+    NSArray *published = BXALPublishedApps();
+    for (NSDictionary *a in published) {
+        NSString *bid = a[@"id"];
+        if ([bid isKindOfClass:[NSString class]] && bid.length) byId[bid] = a;
+    }
+    BXALLog([NSString stringWithFormat:@"v75: published=%lu", (unsigned long)published.count]);
     NSUInteger dropped = 0;
     @try {
         Class wsClass = objc_getClass("LSApplicationWorkspace");
