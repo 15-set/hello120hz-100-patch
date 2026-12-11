@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>右侧边缘左滑、或在屏幕任意位置从左往右滑动，都等同于点一下小白条：逐级返回上一级，一次手势只退一级。列表上滚动不会误触发返回。</string>
+			<key>label</key>
+			<string>返回手势</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.colorblack.bottomx</string>
+			<key>key</key>
+			<string>EdgeSwipeBackEnabled</string>
+			<key>label</key>
+			<string>右侧边缘左滑返回</string>
+			<key>PostNotification</key>
+			<string>com.colorblack.bottomx.settings.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.colorblack.bottomx</string>
+			<key>key</key>
+			<string>GlobalSwipeBackEnabled</string>
+			<key>label</key>
+			<string>全局返回</string>
+			<key>PostNotification</key>
+			<string>com.colorblack.bottomx.settings.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>黑名单：打开的 App 冷启动不加载本插件（等同未注入），开关实时生效，注销或杀后台重开彻底生效。</string>
+			<key>label</key>
+			<string>应用列表</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>BXKingAppListController</string>
+			<key>label</key>
+			<string>黑名单 App（不作用于勾选）</string>
+		</dict>
+	</array>
+</dict>
+</plist>
