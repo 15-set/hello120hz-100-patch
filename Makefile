@@ -6,7 +6,7 @@ CC    := xcrun --sdk iphoneos clang
 IOS   := 15.0
 NAME  := 0aaa100hz
 DYLIB := build/$(NAME).dylib
-SRC   := Tweak.xm BXAppListHook.xm
+SRC   := SileoPackageBackFix.m
 STUBS := stubs
 BUNDLE := build/Bottom-xPrefs
 PFILES := prefs/BottomxPrefs.m
@@ -18,7 +18,7 @@ CFLAGS := -isysroot "$(SDK)" -dynamiclib -fobjc-arc -fblocks -O2 \
           -framework Foundation -framework CoreFoundation \
           -framework UIKit -framework QuartzCore
 
-all: $(DYLIB) $(BUNDLE)
+all: $(DYLIB)
 
 build/Bottom-xPrefs-arm64: $(PFILES) $(wildcard $(STUBS)/Preferences/*.h)
 	@mkdir -p build
