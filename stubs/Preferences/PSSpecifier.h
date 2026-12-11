@@ -1,6 +1,6 @@
 /* 最小 Preferences 头文件桩（Xcode SDK 不包含 Preferences.framework）。
  * 只声明 BXAppListHook 用到的 API，运行时由 Preferences 进程里的真类实现。 */
-#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 typedef enum {
     PSGroupCell = 0,
@@ -36,8 +36,10 @@ typedef enum {
 - (SEL)setter;
 @end
 
-@interface PSListController : NSObject
+@interface PSListController : UIViewController
 - (NSArray *)specifiers;
 - (void)reloadSpecifiers;
-- (PSSpecifier *)specifierForIndexPath:(id)indexPath;
+- (id)readPreferenceValue:(PSSpecifier *)specifier;
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier;
+- (void)setTitle:(NSString *)title;
 @end
