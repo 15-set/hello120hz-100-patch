@@ -137,7 +137,7 @@ static NSArray *BXAllApps(void) {
 }
 
 /* ---------------- 黑名单页 ---------------- */
-@interface BXKingAppListController : PSListController
+@interface BXKingAppListController : PSListController <UISearchResultsUpdating>
 @end
 
 @implementation BXKingAppListController {
@@ -147,19 +147,18 @@ static NSArray *BXAllApps(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"黑名单 App";
-    @try {
+    if (@available(iOS 13.0, *)) {
         UISearchController *sc = [[UISearchController alloc] initWithSearchResultsController:nil];
         sc.obscuresBackgroundDuringPresentation = NO;
+        sc.searchResultsUpdater = self;
         sc.searchBar.placeholder = @"搜索 App 名称或 Bundle ID";
-        [sc.searchBar addTarget:self action:@selector(bxSearchChanged:)
-               forControlEvents:UIControlEventEditingChanged];
         self.navigationItem.searchController = sc;
         self.definesPresentationContext = YES;
-    } @catch (NSException *e) { /* ignore */ }
+    }
 }
 
-- (void)bxSearchChanged:(UISearchBar *)bar {
-    _query = [bar.text copy];
+- (void)updateSearchResultsForSearchController:(UISearchController *)sc {
+    _query = [sc.searchBar.text copy];
     [self reloadSpecifiers];
 }
 
