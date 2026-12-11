@@ -34,14 +34,14 @@ static void BXSLog(NSString *message) {
 }
 
 static BOOL BXSIsSileo(void) {
-    static BOOL yes = NO;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *bid = [[[NSBundle mainBundle] bundleIdentifier] lowercaseString] ?: @"";
-        yes = [bid isEqualToString:@"com.golden.back"] ||
-              [bid containsString:@"sileo"] || [bid containsString:@"coolstar"];
-    });
-    return yes;
+    NSString *bid = [[[NSBundle mainBundle] bundleIdentifier] lowercaseString] ?: @"";
+    if ([bid isEqualToString:@"com.golden.back"] ||
+        [bid containsString:@"sileo"] || [bid containsString:@"coolstar"]) return YES;
+    /* 重打包版本的 bundle id 不一定含 sileo；主二进制里的真实类名更可靠。 */
+    return NSClassFromString(@"Sileo.PackageListViewController") ||
+           NSClassFromString(@"PackageListViewController") ||
+           NSClassFromString(@"Sileo.PackageCollectionViewCell") ||
+           NSClassFromString(@"PackageCollectionViewCell");
 }
 
 static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point);
@@ -56,17 +56,12 @@ static BOOL BXSVisibleListCell(UIView *view, NSInteger depth) {
     return NO;
 }
 
-static BOOL BXSVisiblePackageSearch(UIView *view, NSInteger depth) {
+static BOOL BXSVisiblePackageCell(UIView *view, NSInteger depth) {
     if (!view || depth > 40 || view.hidden || view.alpha < 0.01) return NO;
-    if (view.window) {
-        if ([view isKindOfClass:[UISearchBar class]]) return YES;
-        if ([view isKindOfClass:[UITextField class]]) {
-            NSString *placeholder = [(UITextField *)view placeholder] ?: @"";
-            if ([placeholder containsString:@"搜索插件包"]) return YES;
-        }
-    }
+    if (view.window &&
+        [NSStringFromClass([view class]) containsString:@"PackageCollectionViewCell"]) return YES;
     for (UIView *sub in view.subviews) {
-        if (BXSVisiblePackageSearch(sub, depth + 1)) return YES;
+        if (BXSVisiblePackageCell(sub, depth + 1)) return YES;
     }
     return NO;
 }
@@ -81,18 +76,18 @@ static BOOL BXSMiddlePackagePoint(UIView *view, CGPoint p) {
     CGFloat width = CGRectGetWidth(view.bounds);
     if (p.x < kBXSLeftBand || p.x >= width - kBXSRightBand) return NO;
     UIView *root = view.window ?: view;
-    if (!BXSVisibleListCell(root, 0) || !BXSVisiblePackageSearch(root, 0)) return NO;
-    /* 「搜索插件包 + 可见插件列表」是这个第三级分类列表的稳定特征，
-     * 不再依赖重打包 Sileo 可能不同的导航计数或私有单元格类名。 */
+    if (!BXSVisiblePackageCell(root, 0)) return NO;
+    /* 日志已确认此页是 Sileo.PackageListViewController，nav stack=2。
+     * 只使用真实单元格类名识别页面，不再按界面数猜测导航层数。 */
     UINavigationController *nav = BXSNavigationAtPoint(view, p);
     static CFAbsoluteTime lastProbe = 0;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - lastProbe > 5.0) {
         lastProbe = now;
-        BXSLog([NSString stringWithFormat:@"BXSileoFix v7 page probe nav=%lu",
+        BXSLog([NSString stringWithFormat:@"BXSileoFix v8 package page nav=%lu",
                 (unsigned long)nav.viewControllers.count]);
     }
-    return nav && nav.viewControllers.count >= 2;
+    return nav != nil;
 }
 
 static BOOL BXSMiddlePackageTouch(UIGestureRecognizer *recognizer) {
@@ -176,7 +171,7 @@ static void BXSPopNavigation(UINavigationController *nav) {
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     [nav.view.layer addAnimation:fade forKey:@"bxSileoPackageBack"];
     [nav popViewControllerAnimated:NO];
-    BXSLog(@"BXSileoFix v7 horizontal back fired");
+    BXSLog(@"BXSileoFix v8 horizontal back fired");
 }
 
 /* 单元格会在 gesture recognizer 之前看到同一串 UITouch。直接在窗口派发
@@ -364,7 +359,7 @@ static void BXSInstall(void) {
 __attribute__((constructor)) static void BXSInit(void) {
     if (!BXSIsSileo()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        BXSLog([NSString stringWithFormat:@"BXSileoFix v7 loaded bid=%@",
+        BXSLog([NSString stringWithFormat:@"BXSileoFix v8 loaded bid=%@",
                 [[NSBundle mainBundle] bundleIdentifier] ?: @""]);
         BXSInstall();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
