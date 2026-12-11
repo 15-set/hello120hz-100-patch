@@ -329,8 +329,8 @@ static BOOL BXALAppIsHiddenLikeAltList(id app, NSString *bid) {
 
     id record = BXALSafeValue(app, "correspondingApplicationRecord");
     if (BXALTagArrayContainsHidden(BXALSafeValue(record, "appTags"))) return YES;
-    if (BXALSafeBool(record, "launchProhibited")) return YES;
-    if (BXALSafeBool(app, "isLaunchProhibited")) return YES;
+    /* v74: launchProhibited 的 App（部分系统组件）也要显示，用户要求"全部 App"。
+     * 只过滤真正隐藏的组件（SBAppTags 含 hidden）和 WebApp 片段。 */
 
     NSURL *bundleURL = BXALSafeValue(app, "bundleURL");
     if ([bundleURL isKindOfClass:[NSURL class]]) {
@@ -401,14 +401,20 @@ static NSArray *BXALInstalledApps(void) {
     @try {
         Class wsClass = objc_getClass("LSApplicationWorkspace");
         id ws = [wsClass performSelector:@selector(defaultWorkspace)];
-        /* AltList uses allInstalledApplications (types 0 + 1); v68 used
-         * allApplications. Prefer the same source AltList sees. */
-        NSArray *all = nil;
+        /* v74: 取两套列表的并集。allInstalledApplications 会漏掉一部分
+         * 巨魔/自签 App，allApplications 又会漏掉另一部分，单用任何一个都
+         * 会出现"好多 App 没显示"。 */
+        NSMutableArray *all = [NSMutableArray array];
         SEL installedSel = sel_registerName("allInstalledApplications");
-        if ([ws respondsToSelector:installedSel])
-            all = ((id (*)(id, SEL))objc_msgSend)(ws, installedSel);
-        if (![all isKindOfClass:[NSArray class]])
-            all = [ws performSelector:@selector(allApplications)];
+        if ([ws respondsToSelector:installedSel]) {
+            id a = ((id (*)(id, SEL))objc_msgSend)(ws, installedSel);
+            if ([a isKindOfClass:[NSArray class]]) [all addObjectsFromArray:(NSArray *)a];
+        }
+        @try {
+            id b = [ws performSelector:@selector(allApplications)];
+            if ([b isKindOfClass:[NSArray class]]) [all addObjectsFromArray:(NSArray *)b];
+        } @catch (NSException *e) { /* ignore */ }
+        BXALLog([NSString stringWithFormat:@"v74: LS raw=%lu", (unsigned long)all.count]);
         for (id app in all) {
             @try {
                 NSString *bid = [app performSelector:@selector(bundleIdentifier)];
@@ -746,10 +752,9 @@ static NSArray *BXALSelfSpecifiers(id me) {
     NSArray *apps = BXALInstalledApps();
     NSMutableArray *specs = [NSMutableArray array];
 
-    NSString *hint = [key isEqualToString:kBXALGlobalBlockKey]
-        ? @"打开=关闭该 App 的全局返回（非系统走本插件，系统走 PanCake）；系统原生侧滑不受影响。"
-        : @"打开=关闭该 App 的右侧边缘左滑返回（直接写入左滑返回插件黑名单）。";
-    PSSpecifier *group = [PSSpecifier groupSpecifierWithName:@"已安装应用"];
+    NSString *hint = @"打开开关 = 该 App 不启用本插件：全局 + 右侧边缘手势都关闭，冷启动也不加载插件。上方可搜索名称或 Bundle ID。";
+    PSSpecifier *group = [PSSpecifier groupSpecifierWithName:
+                          [NSString stringWithFormat:@"全部应用（%lu）", (unsigned long)apps.count]];
     [group setProperty:hint forKey:@"footerText"];
     [specs addObject:group];
 
