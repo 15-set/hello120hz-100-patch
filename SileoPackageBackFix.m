@@ -18,6 +18,21 @@ static CGPoint sBXSTrackedStart = CGPointZero;
 static BOOL sBXSTracking = NO;
 static CFAbsoluteTime sBXSLastBackAt = 0;
 
+static void BXSLog(NSString *message) {
+    @try {
+        NSString *path = @"/var/mobile/Library/Preferences/com.colorblack.bottomx.swipeback.log";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path])
+            [fm createFileAtPath:path contents:nil attributes:nil];
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!handle) return;
+        [handle seekToEndOfFile];
+        NSString *line = [NSString stringWithFormat:@"%@\n", message];
+        [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    } @catch (__unused NSException *e) { }
+}
+
 static BOOL BXSIsSileo(void) {
     static BOOL yes = NO;
     static dispatch_once_t once;
@@ -41,6 +56,21 @@ static BOOL BXSVisibleListCell(UIView *view, NSInteger depth) {
     return NO;
 }
 
+static BOOL BXSVisiblePackageSearch(UIView *view, NSInteger depth) {
+    if (!view || depth > 40 || view.hidden || view.alpha < 0.01) return NO;
+    if (view.window) {
+        if ([view isKindOfClass:[UISearchBar class]]) return YES;
+        if ([view isKindOfClass:[UITextField class]]) {
+            NSString *placeholder = [(UITextField *)view placeholder] ?: @"";
+            if ([placeholder containsString:@"搜索插件包"]) return YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (BXSVisiblePackageSearch(sub, depth + 1)) return YES;
+    }
+    return NO;
+}
+
 static UIView *BXSHitView(UIView *root, CGPoint point) {
     @try { return [root hitTest:point withEvent:nil]; }
     @catch (__unused NSException *e) { return nil; }
@@ -51,11 +81,18 @@ static BOOL BXSMiddlePackagePoint(UIView *view, CGPoint p) {
     CGFloat width = CGRectGetWidth(view.bounds);
     if (p.x < kBXSLeftBand || p.x >= width - kBXSRightBand) return NO;
     UIView *root = view.window ?: view;
-    if (!BXSVisibleListCell(root, 0)) return NO;
-    /* 软件源=1、源详情=2、分类插件列表=3。只接管这个第三页，
-     * 不再猜测具体单元格类名；第二页和插件详情页均不走本补丁。 */
+    if (!BXSVisibleListCell(root, 0) || !BXSVisiblePackageSearch(root, 0)) return NO;
+    /* 「搜索插件包 + 可见插件列表」是这个第三级分类列表的稳定特征，
+     * 不再依赖重打包 Sileo 可能不同的导航计数或私有单元格类名。 */
     UINavigationController *nav = BXSNavigationAtPoint(view, p);
-    return nav && nav.viewControllers.count == 3;
+    static CFAbsoluteTime lastProbe = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastProbe > 5.0) {
+        lastProbe = now;
+        BXSLog([NSString stringWithFormat:@"BXSileoFix v7 page probe nav=%lu",
+                (unsigned long)nav.viewControllers.count]);
+    }
+    return nav && nav.viewControllers.count >= 2;
 }
 
 static BOOL BXSMiddlePackageTouch(UIGestureRecognizer *recognizer) {
@@ -139,6 +176,7 @@ static void BXSPopNavigation(UINavigationController *nav) {
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     [nav.view.layer addAnimation:fade forKey:@"bxSileoPackageBack"];
     [nav popViewControllerAnimated:NO];
+    BXSLog(@"BXSileoFix v7 horizontal back fired");
 }
 
 /* 单元格会在 gesture recognizer 之前看到同一串 UITouch。直接在窗口派发
@@ -326,6 +364,8 @@ static void BXSInstall(void) {
 __attribute__((constructor)) static void BXSInit(void) {
     if (!BXSIsSileo()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        BXSLog([NSString stringWithFormat:@"BXSileoFix v7 loaded bid=%@",
+                [[NSBundle mainBundle] bundleIdentifier] ?: @""]);
         BXSInstall();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
                                                           object:nil
