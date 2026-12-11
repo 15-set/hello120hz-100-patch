@@ -16,7 +16,26 @@ CFLAGS := -isysroot "$(SDK)" -dynamiclib -fobjc-arc -fblocks -O2 \
           -framework Foundation -framework CoreFoundation \
           -framework UIKit -framework QuartzCore
 
-all: $(DYLIB)
+all: $(DYLIB) $(BUNDLE)
+
+BUNDLE := build/BXKingPrefs
+PFILES := prefs/BXKingPrefs.m
+
+build/BXKingPrefs-arm64: $(PFILES) $(wildcard $(STUBS)/Preferences/*.h)
+	@mkdir -p build
+	$(CC) -target arm64-apple-ios$(IOS) -isysroot "$(SDK)" -bundle -fobjc-arc -fblocks \
+	      -O2 -I$(STUBS) -Wl,-undefined,dynamic_lookup \
+	      -framework Foundation -framework UIKit -o $@ $(PFILES)
+
+build/BXKingPrefs-arm64e: $(PFILES) $(wildcard $(STUBS)/Preferences/*.h)
+	@mkdir -p build
+	$(CC) -target arm64e-apple-ios$(IOS) -isysroot "$(SDK)" -bundle -fobjc-arc -fblocks \
+	      -O2 -I$(STUBS) -Wl,-undefined,dynamic_lookup \
+	      -framework Foundation -framework UIKit -o $@ $(PFILES)
+
+$(BUNDLE): build/BXKingPrefs-arm64 build/BXKingPrefs-arm64e
+	lipo -create $^ -output $@
+	@if command -v ldid >/dev/null 2>&1; then ldid -S $@; else codesign -f -s - $@; fi
 
 build/$(NAME)-arm64.dylib: $(SRC) $(wildcard $(STUBS)/Preferences/*.h)
 	@mkdir -p build
