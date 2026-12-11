@@ -151,8 +151,8 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
             BOOL competingSwipe = [other isKindOfClass:[UIPanGestureRecognizer class]] ||
                                   [other isKindOfClass:[UISwipeGestureRecognizer class]];
             if (!competingSwipe) continue;
-            if ([v isKindOfClass:[UIScrollView class]] &&
-                other == [(UIScrollView *)v panGestureRecognizer]) continue;
+            /* 列表滚动 pan 也必须等待方向判断：水平右滑由返回优先，
+             * shouldBegin 会让明显垂直滚动在这里失败并交还给列表。 */
             @try { [other requireGestureRecognizerToFail:gestureRecognizer]; }
             @catch (__unused NSException *e) { }
         }
