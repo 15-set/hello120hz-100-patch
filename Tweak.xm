@@ -361,14 +361,39 @@ static NSSet *BXBlockedSet(NSString *key) {
     return out;
 }
 
+/* v74: 个别 App 运行时的 bundle id 和安装包里登记的不一样（陌陌就有
+ * com.wemomo.momoappdemo1 / com.wemomo.momoapp 两个），黑名单里存的是
+ * 哪一个都要能命中，否则"加了陌陌还是能滑动返回"。 */
+static NSArray *BXBidAliases(NSString *bid) {
+    if (!bid.length) return @[];
+    NSMutableArray *a = [NSMutableArray arrayWithObject:bid];
+    if ([bid isEqualToString:@"com.wemomo.momoappdemo1"]) {
+        [a addObject:@"com.wemomo.momoapp"];
+        [a addObject:@"com.wemomo.momo"];
+    } else if ([bid isEqualToString:@"com.wemomo.momoapp"] ||
+               [bid isEqualToString:@"com.wemomo.momo"]) {
+        [a addObject:@"com.wemomo.momoappdemo1"];
+        [a addObject:@"com.wemomo.momoapp"];
+        [a addObject:@"com.wemomo.momo"];
+    }
+    return a;
+}
+
+static BOOL BXSetHasAnyBid(NSSet *set, NSString *bid) {
+    if (!set.count) return NO;
+    for (NSString *x in BXBidAliases(bid))
+        if ([set containsObject:x]) return YES;
+    return NO;
+}
+
 static BOOL BXAppInGlobalBlocked(void) {
     /* v71: cached set, refreshed on every settings.changed (the old v67
      * "no cache" comment was about a one-shot dispatch_once cache, which is
      * NOT what v71 does - the Darwin observer rebuilds this on every edit). */
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     if (bid.length == 0) return NO;
-    if (sBXCacheReady) return [sBXCacheGlobalBlocked containsObject:bid];
-    return [BXBlockedSet(@"GlobalBlockedApps") containsObject:bid];
+    if (sBXCacheReady) return BXSetHasAnyBid(sBXCacheGlobalBlocked, bid);
+    return BXSetHasAnyBid(BXBlockedSet(@"GlobalBlockedApps"), bid);
 }
 
 /* v65.1: PanCake ships byte-for-byte and its filter (com.apple.UIKit) injects
@@ -578,8 +603,8 @@ static BOOL BXAppInEdgeBlocked(void) {
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     if (bid.length == 0) return NO;
     if (sBXCacheReady) {
-        return [sBXCacheLeftPanSelected containsObject:bid] ||
-               [sBXCacheEdgeBlocked containsObject:bid];
+        return BXSetHasAnyBid(sBXCacheLeftPanSelected, bid) ||
+               BXSetHasAnyBid(sBXCacheEdgeBlocked, bid);
     }
     NSMutableSet *ids = [NSMutableSet set];
     NSDictionary *lp = [[NSUserDefaults standardUserDefaults]
@@ -588,7 +613,7 @@ static BOOL BXAppInEdgeBlocked(void) {
     if ([sel isKindOfClass:[NSArray class]]) [ids addObjectsFromArray:(NSArray *)sel];
     else if ([sel isKindOfClass:[NSSet class]]) [ids addObjectsFromArray:[(NSSet *)sel allObjects]];
     for (id b in BXBlockedSet(@"EdgeBlockedApps")) [ids addObject:b];
-    return [ids containsObject:bid];
+    return BXSetHasAnyBid(ids, bid);
 }
 
 /* Does this recognizer drive a UIKit interactive pop via the private
@@ -2330,8 +2355,12 @@ static BOOL BXBlockedAtLaunch(NSString *bid) {
     if ([bid isEqualToString:@"com.apple.springboard"] ||
         [bid isEqualToString:@"com.apple.Preferences"]) return NO;
     if (!sBXCacheReady) BXRefreshPrefsCache();
-    if ([sBXCacheGlobalBlocked containsObject:bid]) return YES;
-    if ([sBXCacheLegacyBlocked containsObject:bid]) return YES;
+    BXLog(@"v74: blocklist check bid=%@ global=%lu legacy=%lu edge=%lu",
+          bid, (unsigned long)sBXCacheGlobalBlocked.count,
+          (unsigned long)sBXCacheLegacyBlocked.count,
+          (unsigned long)sBXCacheEdgeBlocked.count);
+    if (BXSetHasAnyBid(sBXCacheGlobalBlocked, bid)) return YES;
+    if (BXSetHasAnyBid(sBXCacheLegacyBlocked, bid)) return YES;
     return NO;
 }
 
@@ -2414,6 +2443,7 @@ __attribute__((constructor)) static void BXInit(void) {
          * the real class is already present, so the native class always wins.
          * Retry: Preferences.framework loads lazily after our ctor. */
         if ([bid isEqualToString:@"com.apple.Preferences"]) {
+            BXALRegisterSelfControllers();   /* v74: 尽早注册，用户点得快也能打开 */
             for (NSNumber *d in @[@0.2, @1.0, @2.5, @4.0]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                              (int64_t)([d doubleValue] * NSEC_PER_SEC)),
@@ -2421,6 +2451,9 @@ __attribute__((constructor)) static void BXInit(void) {
                     BXALInstallAppListHook();
                     BXALInstallExportAction();
                     BXALEnsureATLClass();
+                    /* v74: Root.plist 现在直接指向我们的
+                     * BXKingGlobalAppListController，必须保证它已注册。 */
+                    BXALRegisterSelfControllers();
                 });
             }
         }
