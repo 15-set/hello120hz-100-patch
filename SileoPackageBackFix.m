@@ -11,6 +11,12 @@ static const char kBXSInstalledKey = 'i';
 static const char kBXSConsumedKey = 'c';
 static IMP sBXSOriginalShouldBegin = NULL;
 static BOOL sBXSHooked = NO;
+static IMP sBXSOriginalSendEvent = NULL;
+static BOOL sBXSSendEventHooked = NO;
+static __unsafe_unretained UITouch *sBXSTrackedTouch = nil;
+static CGPoint sBXSTrackedStart = CGPointZero;
+static BOOL sBXSTracking = NO;
+static CFAbsoluteTime sBXSLastBackAt = 0;
 
 static BOOL BXSIsSileo(void) {
     static BOOL yes = NO;
@@ -121,6 +127,85 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
     return nil;
 }
 
+static void BXSPopNavigation(UINavigationController *nav) {
+    if (!nav || nav.viewControllers.count < 2) return;
+    UIGestureRecognizer *stock = nav.interactivePopGestureRecognizer;
+    if (stock.state == UIGestureRecognizerStateBegan ||
+        stock.state == UIGestureRecognizerStateChanged) return;
+    sBXSLastBackAt = CFAbsoluteTimeGetCurrent();
+    CATransition *fade = [CATransition animation];
+    fade.type = kCATransitionFade;
+    fade.duration = 0.08;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [nav.view.layer addAnimation:fade forKey:@"bxSileoPackageBack"];
+    [nav popViewControllerAnimated:NO];
+}
+
+/* 单元格会在 gesture recognizer 之前看到同一串 UITouch。直接在窗口派发
+ * 事件时判断第三页的水平位移，不再依赖单元格是否愿意让出手势。 */
+static void BXSProcessTouches(UIWindow *window, UIEvent *event) {
+    if (!window || !event) return;
+    for (UITouch *touch in [event allTouches]) {
+        if (touch.window != window) continue;
+        UITouchPhase phase = touch.phase;
+        if (phase == UITouchPhaseBegan) {
+            if (sBXSTracking && sBXSTrackedTouch != touch) {
+                sBXSTracking = NO;  // 多指触摸不做返回
+                continue;
+            }
+            CGPoint p = [touch locationInView:window];
+            sBXSTrackedTouch = touch;
+            sBXSTrackedStart = p;
+            sBXSTracking = BXSMiddlePackagePoint(window, p);
+            continue;
+        }
+        if (!sBXSTracking || touch != sBXSTrackedTouch) continue;
+        if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
+            sBXSTracking = NO;
+            sBXSTrackedTouch = nil;
+            continue;
+        }
+        if (phase != UITouchPhaseMoved) continue;
+
+        CGPoint now = [touch locationInView:window];
+        CGFloat dx = now.x - sBXSTrackedStart.x;
+        CGFloat dy = now.y - sBXSTrackedStart.y;
+        if (CFAbsoluteTimeGetCurrent() - sBXSLastBackAt < 0.30) {
+            sBXSTracking = NO;
+            continue;
+        }
+        /* 明显的纵向滚动交还列表，不进入返回。 */
+        if (dx < 22.0 && fabs(dy) > 24.0 && fabs(dy) > fabs(dx) * 1.6) {
+            sBXSTracking = NO;
+            continue;
+        }
+        BOOL horizontal = fabs(dy) <= fabs(dx) * 1.35 + 8.0;
+        if (dx < 22.0 || !horizontal) continue;
+
+        sBXSTracking = NO;
+        sBXSTrackedTouch = nil;
+        UINavigationController *nav = BXSNavigationAtPoint(window, sBXSTrackedStart);
+        BXSPopNavigation(nav);
+    }
+}
+
+static void BXSPatchedSendEvent(UIWindow *window, SEL _cmd, UIEvent *event) {
+    @try { BXSProcessTouches(window, event); }
+    @catch (__unused NSException *e) { }
+    if (sBXSOriginalSendEvent)
+        ((void (*)(id, SEL, id))sBXSOriginalSendEvent)(window, _cmd, event);
+}
+
+static void BXSHookWindowEvents(void) {
+    if (sBXSSendEventHooked) return;
+    Method method = class_getInstanceMethod([UIWindow class], @selector(sendEvent:));
+    if (!method) return;
+    sBXSOriginalSendEvent = method_getImplementation(method);
+    if (!sBXSOriginalSendEvent) return;
+    method_setImplementation(method, (IMP)BXSPatchedSendEvent);
+    sBXSSendEventHooked = YES;
+}
+
 @interface BXSileoPackageBackDelegate : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)bxs_handlePan:(UIPanGestureRecognizer *)pan;
@@ -210,18 +295,9 @@ static UINavigationController *BXSNavigationAtPoint(UIView *root, CGPoint point)
 
     objc_setAssociatedObject(pan, &kBXSConsumedKey, @YES,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (CFAbsoluteTimeGetCurrent() - sBXSLastBackAt < 0.30) return;
     UINavigationController *nav = BXSNavigationAtPoint(pan.view, [pan locationInView:pan.view]);
-    if (nav.viewControllers.count < 2) return;
-    UIGestureRecognizer *stock = nav.interactivePopGestureRecognizer;
-    if (stock.state == UIGestureRecognizerStateBegan ||
-        stock.state == UIGestureRecognizerStateChanged) return;
-
-    CATransition *fade = [CATransition animation];
-    fade.type = kCATransitionFade;
-    fade.duration = 0.08;
-    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    [nav.view.layer addAnimation:fade forKey:@"bxSileoPackageBack"];
-    [nav popViewControllerAnimated:NO];
+    BXSPopNavigation(nav);
 }
 
 @end
@@ -242,6 +318,7 @@ static void BXSInstallOnWindow(UIWindow *window) {
 
 static void BXSInstall(void) {
     BXSHookOriginalDelegate();
+    BXSHookWindowEvents();
     for (UIWindow *window in [UIApplication sharedApplication].windows)
         BXSInstallOnWindow(window);
 }
