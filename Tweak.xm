@@ -341,39 +341,43 @@ static BOOL BXIsSystemApp(void) {
  * dylib enforces its half here in-process. */
 static NSSet *BXBlockedSet(NSString *key) {
     NSMutableSet *out = [NSMutableSet set];
-    /* v75: 先用 CFPreferences 读（陌陌这类沙盒 App 里 NSUserDefaults 的
-     * persistentDomain 会返回空，但 CFPreferencesCopyAppValue 正常 —— 日志里
-     * 陌陌 global=0 而 Spotlight global=10 就是这个原因）。 */
-    if ([key isKindOfClass:[NSString class]]) {
-        CFStringRef cfKey = CFStringCreateWithCString(NULL, key.UTF8String, kCFStringEncodingUTF8);
-        CFStringRef cfDom = CFStringCreateWithCString(NULL, kBXDomain.UTF8String, kCFStringEncodingUTF8);
-        if (cfKey && cfDom) {
-            CFPropertyListRef v = CFPreferencesCopyAppValue(cfKey, cfDom);
-            if (v) {
-                if (CFGetTypeID(v) == CFArrayGetTypeID())
-                    [out addObjectsFromArray:(__bridge NSArray *)v];
-                CFRelease(v);
+    if (![key isKindOfClass:[NSString class]] || !key.length) return out;
+    /* v82: 原插件面板把自己的选择写在它自己的 bundle 偏好域
+     * com.colorblack.bottomx.prefs 里，旧版只读 com.colorblack.bottomx，
+     * 所以"勾了 App 还是不生效"。这里两个域 + 磁盘文件全读，键名大小写都兼容。 */
+    NSArray *domains = @[kBXDomain, @"com.colorblack.bottomx.prefs"];
+    NSArray *keys = @[key, [key lowercaseString]];
+    for (NSString *dom in domains) {
+        for (NSString *k in keys) {
+            CFStringRef cfKey = CFStringCreateWithCString(NULL, k.UTF8String, kCFStringEncodingUTF8);
+            CFStringRef cfDom = CFStringCreateWithCString(NULL, dom.UTF8String, kCFStringEncodingUTF8);
+            if (cfKey && cfDom) {
+                CFPropertyListRef v = CFPreferencesCopyAppValue(cfKey, cfDom);
+                if (v) {
+                    if (CFGetTypeID(v) == CFArrayGetTypeID())
+                        [out addObjectsFromArray:(__bridge NSArray *)v];
+                    CFRelease(v);
+                }
+                CFRelease(cfKey);
+                CFRelease(cfDom);
             }
-            CFRelease(cfKey);
-            CFRelease(cfDom);
         }
-    }
-    NSDictionary *d = [[NSUserDefaults standardUserDefaults] persistentDomainForName:kBXDomain];
-    id raw = d[key];
-    if ([raw isKindOfClass:[NSArray class]]) [out addObjectsFromArray:(NSArray *)raw];
-    else if ([raw isKindOfClass:[NSSet class]]) [out addObjectsFromArray:[(NSSet *)raw allObjects]];
-    /* v73: cfprefsd 在部分沙盒 App 里会屏蔽外来域，直接读磁盘上的偏好文件兜底。
-     * 设置页（Preferences）每次开关都会把同一份内容写进这些文件。 */
-    for (NSString *path in @[
-        @"/var/mobile/Library/Preferences/com.colorblack.bottomx.plist",
-        @"/private/var/mobile/Library/Preferences/com.colorblack.bottomx.plist",
-        @"/var/jb/var/mobile/Library/Preferences/com.colorblack.bottomx.plist",
-        @"/var/jb/private/var/mobile/Library/Preferences/com.colorblack.bottomx.plist"
-    ]) {
-        NSDictionary *f = [NSDictionary dictionaryWithContentsOfFile:path];
-        id v = [key isKindOfClass:[NSString class]] ? f[key] : nil;
-        if ([v isKindOfClass:[NSArray class]]) [out addObjectsFromArray:(NSArray *)v];
-        else if ([v isKindOfClass:[NSSet class]]) [out addObjectsFromArray:[(NSSet *)v allObjects]];
+        NSDictionary *d = [[NSUserDefaults standardUserDefaults] persistentDomainForName:dom];
+        for (NSString *k in keys) {
+            id raw = d[k];
+            if ([raw isKindOfClass:[NSArray class]]) [out addObjectsFromArray:(NSArray *)raw];
+            else if ([raw isKindOfClass:[NSSet class]]) [out addObjectsFromArray:[(NSSet *)raw allObjects]];
+        }
+        for (NSString *path in @[[NSString stringWithFormat:@"/var/mobile/Library/Preferences/%@.plist", dom],
+                                 [NSString stringWithFormat:@"/private/var/mobile/Library/Preferences/%@.plist", dom],
+                                 [NSString stringWithFormat:@"/var/jb/var/mobile/Library/Preferences/%@.plist", dom]]) {
+            NSDictionary *f = [NSDictionary dictionaryWithContentsOfFile:path];
+            for (NSString *k in keys) {
+                id v = f[k];
+                if ([v isKindOfClass:[NSArray class]]) [out addObjectsFromArray:(NSArray *)v];
+                else if ([v isKindOfClass:[NSSet class]]) [out addObjectsFromArray:[(NSSet *)v allObjects]];
+            }
+        }
     }
     return out;
 }
