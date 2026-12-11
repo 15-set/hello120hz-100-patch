@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """最小 deb 打包器（不依赖 dpkg-deb / fakeroot，Windows/macOS/Linux 均可运行）。
 
 用法：
@@ -66,7 +66,7 @@ def walk_entries(root):
         for f in files:
             p = os.path.join(cur, f)
             arc = "./" + os.path.relpath(p, root).replace(os.sep, "/")
-            mode = 0o755 if f.endswith(".dylib") else 0o644
+            mode = 0o755 if (f.endswith(".dylib") or f == "BXKingPrefs") else 0o644
             out.append((arc, p, mode, False))
     return out
 
@@ -101,6 +101,14 @@ def make_deb(layout, debian, dylib, out_path, version, dylib_name):
         plist = os.path.join(dest_dir, os.path.splitext(dylib_name)[0] + ".plist")
         if not os.path.isfile(plist):
             sys.exit("layout 里缺少过滤器 plist: %s" % plist)
+
+        bundle_bin = os.path.join("build", "BXKingPrefs")
+        if os.path.isfile(bundle_bin):
+            bdir = os.path.join(payload, "Library/PreferenceBundles/BXKingPrefs.bundle")
+            os.makedirs(bdir, exist_ok=True)
+            bdst = os.path.join(bdir, "BXKingPrefs")
+            shutil.copy2(bundle_bin, bdst)
+            os.chmod(bdst, 0o755)
 
         data_entries = walk_entries(payload)
 
