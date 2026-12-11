@@ -1309,6 +1309,23 @@ static BOOL BXIsSileoApp(void) {
     return yes;
 }
 
+/* v83: Sileo 的插件包列表单元格自带一个横向 pan。仅跳过“让位给 App 返回”
+ * 还不够——该 pan 仍可能抢先识别并取消窗口上的全局返回。这里精确识别
+ * PackageCollectionViewCell 的视图链，供手势竞争处理和短距离触发使用；
+ * 不碰列表自身的 UIScrollView pan，因此上下滚动保持原样。 */
+static BOOL BXIsSileoPackageCellView(UIView *view) {
+    if (!BXIsSileoApp() || !view) return NO;
+    UIView *v = view;
+    NSInteger depth = 0;
+    while (v && depth++ < 14) {
+        NSString *name = NSStringFromClass([v class]);
+        if ([name rangeOfString:@"PackageCollectionViewCell"].location != NSNotFound)
+            return YES;
+        v = [v superview];
+    }
+    return NO;
+}
+
 /* v58 - only the LEAF VC decides whether the finger is on the comment/intro
  * sheet. Never walk the parent chain: the video page STPlayerController has
  * STListVC as an ancestor, so parent matching would kill video-page back
@@ -1929,6 +1946,33 @@ static Class BXDelegateClass(void) {
                     return YES;                      /* app's own pan: coexist */
                 }
                 if (BXIsSystemBackGesture(o)) return NO;
+
+                /* v83: Sileo 插件包单元格的普通右滑 pan 不是返回手势，却会
+                 * 与窗口全局 pan 竞争。只有它已经向右横向开始拖动时才临时让
+                 * 它退出这次竞争；列表滚动 pan、文字长按和其他 Sileo 页面不动。 */
+                if (BXIsSileoApp() && BXIsSileoPackageCellView([o view]) &&
+                    [o isKindOfClass:[UIPanGestureRecognizer class]]) {
+                    UIView *ov = [o view];
+                    BOOL isScrollPan = NO;
+                    if ([ov isKindOfClass:[UIScrollView class]])
+                        isScrollPan = (o == [(UIScrollView *)ov panGestureRecognizer]);
+                    UIGestureRecognizerState os = [o state];
+                    CGPoint ot = [(UIPanGestureRecognizer *)o translationInView:ov];
+                    BOOL activeRightPan = (os == UIGestureRecognizerStateBegan ||
+                                           os == UIGestureRecognizerStateChanged) &&
+                                          ot.x > 4.0 && ot.x >= fabs(ot.y) * 0.8;
+                    if (!isScrollPan && activeRightPan) {
+                        BXVerboseLog(@"v83: sileo package-cell pan yields to global back");
+                        [o setEnabled:NO];
+                        UIGestureRecognizer *weakO = o;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                                       dispatch_get_main_queue(), ^{
+                            [weakO setEnabled:YES];
+                        });
+                    }
+                    return YES;
+                }
+
                 /* v32: only the Messages cell "pin" pan may be suppressed.
                  * v31 disabled EVERY non-scroll gesture here, which also
                  * killed the compose field's tap / long-press (field would
@@ -2104,8 +2148,12 @@ static void BXHandlePan(UIPanGestureRecognizer *pan) {
      * mid-swipe; on Ended keep the original short-travel + speed feel. */
     CGPoint d = isGlobal ? sd : t;
     BOOL horizontal = (fabs(d.y) <= fabs(d.x) * kBXDirectionRatio + 8.0);
-    CGFloat trigDist = BXTriggerDistance();
-    CGFloat changedDist = BXChangedTriggerDist();
+    /* v83: 只在 Sileo 插件包单元格上缩短全局返回触发距离，解决从屏幕中间、
+     * 尤其手指落在标题/描述文字上时短滑不灵敏；其他页面阈值完全不变。 */
+    BOOL sileoPackageCell = isGlobal &&
+                            BXIsSileoPackageCellView(BXHitViewAtPoint(view, start));
+    CGFloat trigDist = BXTriggerDistance() * (sileoPackageCell ? 0.82 : 1.0);
+    CGFloat changedDist = BXChangedTriggerDist() * (sileoPackageCell ? 0.72 : 1.0);
     BOOL dirOK = isGlobal ? (d.x >= trigDist * 0.55)
                           : (d.x <= -trigDist * 0.55);
     BOOL enough;
@@ -2115,7 +2163,8 @@ static void BXHandlePan(UIPanGestureRecognizer *pan) {
          * list cannot fire this. */
         enough = dirOK && (fabs(d.x) >= changedDist);
     } else {
-        BOOL fastEnough = isGlobal ? (sv.x >= kBXVelocityGate) : (v.x <= -kBXVelocityGate);
+        CGFloat velocityGate = kBXVelocityGate * (sileoPackageCell ? 0.80 : 1.0);
+        BOOL fastEnough = isGlobal ? (sv.x >= velocityGate) : (v.x <= -velocityGate);
         enough = dirOK && (fabs(d.x) >= trigDist || fastEnough);
     }
 
