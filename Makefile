@@ -21,7 +21,7 @@ build/$(NAME)-arm64.dylib: $(SRC) $(wildcard $(STUBS)/Preferences/*.h)
 
 build/$(NAME)-arm64e.dylib: $(SRC) $(wildcard $(STUBS)/Preferences/*.h)
 	@mkdir -p build
-	$(CC) -target arm64-apple-ios$(IOS) $(CFLAGS) -o $@ $(SRC)
+	$(CC) -target arm64e-apple-ios$(IOS) $(CFLAGS) -o $@ $(SRC)
 
 $(DYLIB): build/$(NAME)-arm64.dylib build/$(NAME)-arm64e.dylib
 	file $^
