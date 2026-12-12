@@ -1,0 +1,709 @@
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <Preferences/PSSpecifier.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+
+/* 0.4.20 三合一整合协调层：原三套手势保持不变，在这里执行实时开关门控、
+ * 同一次触摸的单提供方仲裁，以及两个整合黑名单的完整 App 枚举。 */
+
+typedef NS_ENUM(NSInteger, BXOwner) {
+    BXOwnerUnknown = 0,
+    BXOwnerBXGlobal,
+    BXOwnerBXEdge,
+    BXOwnerPanCakeGlobal,
+    BXOwnerPanCakeRestore,
+    BXOwnerLeftPan,
+    BXOwnerStock,
+};
+
+static const char kBXOwnerKey = 'o';
+static const char kBXDecisionKey = 'd';
+static const char kBXSuppressedKey = 's';
+static const char kBXQueryKey = 'q';
+static const char kBXSearchKey = 'c';
+static const char kBXUpdaterKey = 'u';
+static const char kBXSelectionKey = 'l';
+static const char kBXPrefPatchedKey = 'p';
+
+static NSHashTable *sBXGestures;
+static NSHashTable *sBXDisabledByUs;
+static __weak UIGestureRecognizer *sBXActiveGesture;
+static CFAbsoluteTime sBXActiveAt;
+static IMP sBXOriginalShouldBegin;
+static IMP sBXOriginalBXAction;
+static BOOL sBXDelegateHooked;
+static BOOL sBXPrefsHooked;
+
+static void BXLog(NSString *message) {
+    @try {
+        NSString *path = @"/var/mobile/Library/Preferences/com.king.globalback.integrated.log";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) return;
+        [fh seekToEndOfFile];
+        [fh writeData:[[message stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } @catch (__unused NSException *e) { }
+}
+
+#pragma mark - Preferences
+
+static id BXReadValue(NSString *domain, NSString *key) {
+    if (!domain.length || !key.length) return nil;
+    CFStringRef cfDomain = (__bridge CFStringRef)domain;
+    CFStringRef cfKey = (__bridge CFStringRef)key;
+    CFPreferencesAppSynchronize(cfDomain);
+    CFPropertyListRef value = CFPreferencesCopyAppValue(cfKey, cfDomain);
+    if (value) {
+        id result = [(__bridge id)value copy];
+        CFRelease(value);
+        return result;
+    }
+    NSArray *paths = @[
+        [NSString stringWithFormat:@"/var/mobile/Library/Preferences/%@.plist", domain],
+        [NSString stringWithFormat:@"/private/var/mobile/Library/Preferences/%@.plist", domain],
+        [NSString stringWithFormat:@"/var/jb/var/mobile/Library/Preferences/%@.plist", domain],
+        [NSString stringWithFormat:@"/private/var/jb/var/mobile/Library/Preferences/%@.plist", domain],
+    ];
+    for (NSString *path in paths) {
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+        id result = dict[key];
+        if (result) return result;
+    }
+    return nil;
+}
+
+static BOOL BXReadBool(NSString *domain, NSString *key, BOOL fallback) {
+    id value = BXReadValue(domain, key);
+    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
+}
+
+static NSInteger BXReadInteger(NSString *domain, NSString *key, NSInteger fallback) {
+    id value = BXReadValue(domain, key);
+    return [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : fallback;
+}
+
+static NSSet *BXReadIDSet(NSString *domain, NSString *key) {
+    id raw = BXReadValue(domain, key);
+    NSMutableSet *ids = [NSMutableSet set];
+    if ([raw isKindOfClass:[NSArray class]]) {
+        [ids addObjectsFromArray:(NSArray *)raw];
+    } else if ([raw isKindOfClass:[NSSet class]]) {
+        [ids unionSet:(NSSet *)raw];
+    } else if ([raw isKindOfClass:[NSDictionary class]]) {
+        for (id bid in (NSDictionary *)raw) {
+            id enabled = [(NSDictionary *)raw objectForKey:bid];
+            if (![enabled respondsToSelector:@selector(boolValue)] || [enabled boolValue])
+                if ([bid isKindOfClass:[NSString class]]) [ids addObject:bid];
+        }
+    }
+    return ids;
+}
+
+static BOOL BXBXGlobalBlocked(NSString *bid) {
+    if (!bid.length) return NO;
+    for (NSString *domain in @[@"com.colorblack.bottomx", @"com.colorblack.bottomx.prefs"]) {
+        for (NSString *key in @[@"GlobalBlockedApps", @"UserBlocklist"])
+            if ([BXReadIDSet(domain, key) containsObject:bid]) return YES;
+    }
+    return NO;
+}
+
+static BOOL BXOwnerAllowed(BXOwner owner) {
+    NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    switch (owner) {
+        case BXOwnerBXGlobal:
+            return BXReadBool(@"com.colorblack.bottomx", @"GlobalSwipeBackEnabled", YES) &&
+                   !BXBXGlobalBlocked(bid);
+        case BXOwnerBXEdge:
+            return BXReadBool(@"com.colorblack.bottomx", @"EdgeSwipeBackEnabled", YES);
+        case BXOwnerPanCakeGlobal:
+            return BXReadBool(@"com.anthopak.pancake", @"enabled", YES) &&
+                   BXReadBool(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled", YES) &&
+                   ![BXReadIDSet(@"com.anthopak.pancake", @"blacklistedApps") containsObject:bid];
+        case BXOwnerPanCakeRestore:
+            return BXReadBool(@"com.anthopak.pancake", @"enabled", YES) &&
+                   BXReadBool(@"com.anthopak.pancake", @"restorePreviousVCEnabled", YES) &&
+                   ![BXReadIDSet(@"com.anthopak.pancake", @"blacklistedApps") containsObject:bid];
+        case BXOwnerLeftPan: {
+            if (!BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES)) return NO;
+            BOOL selected = [BXReadIDSet(@"com.25mao.leftPanPrefs", @"selectedApplications") containsObject:bid];
+            BOOL whitelist = BXReadInteger(@"com.25mao.leftPanPrefs", @"filterMode", 0) == 1;
+            return whitelist ? selected : !selected;
+        }
+        case BXOwnerStock:
+            return YES;
+        default:
+            return YES;
+    }
+}
+
+static void BXPostChange(NSString *domain) {
+    CFNotificationCenter center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterPostNotification(center, CFSTR("com.king.globalback.integrated.changed"), NULL, NULL, YES);
+    if ([domain isEqualToString:@"com.anthopak.pancake"]) {
+        CFNotificationCenterPostNotification(center, CFSTR("com.anthopak.pancake/ReloadPrefs"), NULL, NULL, YES);
+        @try {
+            Class cls = objc_getClass("NSDistributedNotificationCenter");
+            id nc = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("defaultCenter")) : nil;
+            if (nc) ((void (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(nc,
+                sel_registerName("postNotificationName:object:userInfo:deliverImmediately:"),
+                @"com.anthopak.pancake.registerPrefs", nil, nil, YES);
+        } @catch (__unused NSException *e) { }
+    } else if ([domain isEqualToString:@"com.25mao.leftPanPrefs"]) {
+        CFNotificationCenterPostNotification(center, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), NULL, NULL, YES);
+    } else {
+        CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.settings.changed"), NULL, NULL, YES);
+    }
+}
+
+static void BXWriteIDs(NSString *domain, NSString *key, NSSet *ids) {
+    NSArray *array = [[ids allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *dict = [[ud persistentDomainForName:domain] mutableCopy] ?: [NSMutableDictionary dictionary];
+    dict[key] = array;
+    [ud setPersistentDomain:dict forName:domain];
+    [ud synchronize];
+    CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)array,
+                             (__bridge CFStringRef)domain);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
+    /* leftPan 直接读取 plist 文件；同步写标准路径，rootless 路径可写时也同步。 */
+    for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
+        NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
+        @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
+    }
+    BXPostChange(domain);
+}
+
+#pragma mark - Gesture ownership and arbitration
+
+static void BXTagGesture(UIGestureRecognizer *g, BXOwner owner) {
+    if (!g || owner == BXOwnerUnknown || owner == BXOwnerStock) return;
+    objc_setAssociatedObject(g, &kBXOwnerKey, @(owner), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!sBXGestures) sBXGestures = [NSHashTable weakObjectsHashTable];
+    if (!sBXDisabledByUs) sBXDisabledByUs = [NSHashTable weakObjectsHashTable];
+    [sBXGestures addObject:g];
+}
+
+static BXOwner BXTaggedOwner(id obj) {
+    NSNumber *value = obj ? objc_getAssociatedObject(obj, &kBXOwnerKey) : nil;
+    return value ? (BXOwner)value.integerValue : BXOwnerUnknown;
+}
+
+static void BXApplyGestureStates(void) {
+    for (UIGestureRecognizer *g in [sBXGestures allObjects]) {
+        BXOwner owner = BXTaggedOwner(g);
+        BOOL allowed = BXOwnerAllowed(owner);
+        if (!allowed && g.enabled) {
+            [sBXDisabledByUs addObject:g];
+            [g setEnabled:NO];
+        } else if (allowed && [sBXDisabledByUs containsObject:g]) {
+            [g setEnabled:YES];
+            [sBXDisabledByUs removeObject:g];
+        }
+    }
+}
+
+static BOOL BXIsTerminal(UIGestureRecognizerState state) {
+    return state == UIGestureRecognizerStateEnded ||
+           state == UIGestureRecognizerStateCancelled ||
+           state == UIGestureRecognizerStateFailed;
+}
+
+static BOOL BXGateGesture(UIGestureRecognizer *g, BXOwner owner) {
+    if (!g) return YES;
+    UIGestureRecognizerState state = g.state;
+    NSNumber *suppressed = objc_getAssociatedObject(g, &kBXSuppressedKey);
+    if (suppressed.boolValue) {
+        if (BXIsTerminal(state)) {
+            objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return NO;
+    }
+
+    NSNumber *decision = objc_getAssociatedObject(g, &kBXDecisionKey);
+    if (!decision || state == UIGestureRecognizerStateBegan) {
+        BOOL allowed = owner == BXOwnerStock || BXOwnerAllowed(owner);
+        decision = @(allowed);
+        objc_setAssociatedObject(g, &kBXDecisionKey, decision, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!decision.boolValue || (sBXActiveGesture && sBXActiveGesture != g && now - sBXActiveAt < 2.0)) {
+        objc_setAssociatedObject(g, &kBXSuppressedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (BXIsTerminal(state)) {
+            objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return NO;
+    }
+    if (!sBXActiveGesture || now - sBXActiveAt >= 2.0) sBXActiveGesture = g;
+    if (sBXActiveGesture == g) sBXActiveAt = now;
+    return YES;
+}
+
+static void BXFinishGesture(UIGestureRecognizer *g) {
+    if (!g || (!BXIsTerminal(g.state) && g.state != UIGestureRecognizerStatePossible)) return;
+    if (sBXActiveGesture == g) {
+        sBXActiveGesture = nil;
+        sBXActiveAt = 0;
+    }
+    objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static UIViewController *BXTopController(void) {
+    UIWindow *window = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.isKeyWindow && !w.hidden) { window = w; break; }
+    }
+    UIViewController *vc = window.rootViewController;
+    NSInteger guard = 0;
+    while (vc && guard++ < 32) {
+        UIViewController *next = nil;
+        if ([vc isKindOfClass:[UINavigationController class]])
+            next = [(UINavigationController *)vc visibleViewController];
+        else if ([vc isKindOfClass:[UITabBarController class]])
+            next = [(UITabBarController *)vc selectedViewController];
+        if (!next) next = vc.presentedViewController;
+        if (!next || next == vc) break;
+        vc = next;
+    }
+    return vc;
+}
+
+static UINavigationController *BXNavigationForGesture(UIGestureRecognizer *g) {
+    UIResponder *r = g.view;
+    NSInteger guard = 0;
+    while (r && guard++ < 40) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            UIViewController *vc = (UIViewController *)r;
+            if (vc.navigationController) return vc.navigationController;
+            if ([vc isKindOfClass:[UINavigationController class]]) return (UINavigationController *)vc;
+        }
+        r = r.nextResponder;
+    }
+    UIViewController *top = BXTopController();
+    return top.navigationController ?: ([top isKindOfClass:[UINavigationController class]] ?
+                                       (UINavigationController *)top : nil);
+}
+
+static BOOL BXIsStockGesture(UIGestureRecognizer *g) {
+    UINavigationController *nav = BXNavigationForGesture(g);
+    return nav && g == nav.interactivePopGestureRecognizer;
+}
+
+static BXOwner BXOwnerFromAssociations(id obj, UIGestureRecognizer *g) {
+    if (!obj || !g) return BXOwnerUnknown;
+    static const struct { const char *name; BXOwner owner; } keys[] = {
+        { "pancake_dismissPanGestureRecognizer", BXOwnerPanCakeGlobal },
+        { "pancake_pushBackPoppedVCEdgePanGestureRecognizer", BXOwnerPanCakeRestore },
+        { "screenDismissPanGestureRecognizer", BXOwnerLeftPan },
+        { "screenEdgePanGestureRecognizer", BXOwnerLeftPan },
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        @try {
+            if (objc_getAssociatedObject(obj, sel_registerName(keys[i].name)) == g) return keys[i].owner;
+        } @catch (__unused NSException *e) { }
+    }
+    return BXOwnerUnknown;
+}
+
+static BXOwner BXOwnerForThirdParty(id target, UIGestureRecognizer *g) {
+    BXOwner owner = BXTaggedOwner(g);
+    if (owner != BXOwnerUnknown) return owner;
+    if (BXIsStockGesture(g)) return BXOwnerStock;
+    UIViewController *top = BXTopController();
+    UINavigationController *nav = BXNavigationForGesture(g);
+    NSMutableArray *objects = [NSMutableArray arrayWithCapacity:8];
+    for (id obj in @[target ?: [NSNull null], g.view ?: [NSNull null],
+                     g.view.window ?: [NSNull null], top ?: [NSNull null], nav ?: [NSNull null]]) {
+        if (obj != [NSNull null]) [objects addObject:obj];
+    }
+    UIResponder *r = g.view;
+    NSInteger guard = 0;
+    while (r && guard++ < 12) {
+        [objects addObject:r];
+        r = r.nextResponder;
+    }
+    for (id obj in objects) {
+        owner = BXOwnerFromAssociations(obj, g);
+        if (owner != BXOwnerUnknown) { BXTagGesture(g, owner); return owner; }
+    }
+    if ([g isKindOfClass:[UIScreenEdgePanGestureRecognizer class]] &&
+        [(UIScreenEdgePanGestureRecognizer *)g edges] == UIRectEdgeRight) {
+        BXTagGesture(g, BXOwnerPanCakeRestore);
+        return BXOwnerPanCakeRestore;
+    }
+    return BXOwnerUnknown;
+}
+
+#pragma mark - Runtime hooks
+
+static void BXHookProviderSetters(void) {
+    static NSMutableSet *hooked;
+    if (!hooked) hooked = [NSMutableSet set];
+    static const struct { const char *name; BXOwner owner; } setters[] = {
+        { "setPancake_dismissPanGestureRecognizer:", BXOwnerPanCakeGlobal },
+        { "setPancake_pushBackPoppedVCEdgePanGestureRecognizer:", BXOwnerPanCakeRestore },
+        { "setScreenDismissPanGestureRecognizer:", BXOwnerLeftPan },
+        { "setScreenEdgePanGestureRecognizer:", BXOwnerLeftPan },
+    };
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return;
+    for (unsigned int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        for (unsigned int j = 0; j < methodCount; j++) {
+            SEL sel = method_getName(methods[j]);
+            for (size_t k = 0; k < sizeof(setters) / sizeof(setters[0]); k++) {
+                if (!sel_isEqual(sel, sel_registerName(setters[k].name))) continue;
+                NSString *key = [NSString stringWithFormat:@"%@|%s", NSStringFromClass(cls), setters[k].name];
+                if ([hooked containsObject:key]) continue;
+                Method method = methods[j];
+                IMP original = method_getImplementation(method);
+                BXOwner owner = setters[k].owner;
+                IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
+                    if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
+                    if ([g isKindOfClass:[UIGestureRecognizer class]]) {
+                        BXTagGesture(g, owner);
+                        if (!BXOwnerAllowed(owner) && g.enabled) {
+                            [sBXDisabledByUs addObject:g];
+                            [g setEnabled:NO];
+                        }
+                    }
+                });
+                method_setImplementation(method, replacement);
+                [hooked addObject:key];
+            }
+        }
+        free(methods);
+    }
+    free(classes);
+}
+
+static void BXHookHandleNavigationTransition(void) {
+    static NSMutableSet *hooked;
+    if (!hooked) hooked = [NSMutableSet set];
+    SEL selector = sel_registerName("handleNavigationTransition:");
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return;
+    for (unsigned int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        for (unsigned int j = 0; j < methodCount; j++) {
+            if (!sel_isEqual(method_getName(methods[j]), selector)) continue;
+            NSString *key = [NSString stringWithFormat:@"%@", NSStringFromClass(cls)];
+            if ([hooked containsObject:key]) continue;
+            IMP original = method_getImplementation(methods[j]);
+            IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
+                BXOwner owner = [g isKindOfClass:[UIGestureRecognizer class]] ?
+                                BXOwnerForThirdParty(me, g) : BXOwnerUnknown;
+                BOOL pass = YES;
+                if (owner != BXOwnerUnknown) pass = BXGateGesture(g, owner);
+                if (pass && original) ((void (*)(id, SEL, id))original)(me, selector, g);
+                if (owner != BXOwnerUnknown) BXFinishGesture(g);
+            });
+            method_setImplementation(methods[j], replacement);
+            [hooked addObject:key];
+        }
+        free(methods);
+    }
+    free(classes);
+}
+
+static BXOwner BXOwnerForOwnPan(UIPanGestureRecognizer *pan) {
+    BXOwner tagged = BXTaggedOwner(pan);
+    if (tagged == BXOwnerBXGlobal || tagged == BXOwnerBXEdge) return tagged;
+    UIView *view = pan.view;
+    CGPoint translation = [pan translationInView:view];
+    CGPoint point = [pan locationInView:view];
+    BOOL edge = translation.x < -0.5 ||
+                (fabs(translation.x) <= 0.5 && point.x > CGRectGetWidth(view.bounds) - 80.0);
+    return edge ? BXOwnerBXEdge : BXOwnerBXGlobal;
+}
+
+static BOOL BXPatchedOwnShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g) {
+    BOOL result = sBXOriginalShouldBegin ?
+        ((BOOL (*)(id, SEL, id))sBXOriginalShouldBegin)(self, _cmd, g) : YES;
+    if (!result || ![g isKindOfClass:[UIPanGestureRecognizer class]]) return result;
+    BXOwner owner = BXOwnerForOwnPan((UIPanGestureRecognizer *)g);
+    BXTagGesture(g, owner);
+    return BXOwnerAllowed(owner);
+}
+
+static void BXPatchedOwnAction(id self, SEL _cmd, UIPanGestureRecognizer *g) {
+    BXOwner owner = BXOwnerForOwnPan(g);
+    BXTagGesture(g, owner);
+    BOOL pass = BXGateGesture(g, owner);
+    if (pass && sBXOriginalBXAction)
+        ((void (*)(id, SEL, id))sBXOriginalBXAction)(self, _cmd, g);
+    BXFinishGesture(g);
+}
+
+static void BXHookOwnDelegate(void) {
+    if (sBXDelegateHooked) return;
+    Class cls = objc_getClass("BXEdgePanV3Delegate");
+    if (!cls) return;
+    Method begin = class_getInstanceMethod(cls, @selector(gestureRecognizerShouldBegin:));
+    Method action = class_getInstanceMethod(cls, sel_registerName("bx_handlePanV3:"));
+    if (!begin || !action) return;
+    sBXOriginalShouldBegin = method_getImplementation(begin);
+    sBXOriginalBXAction = method_getImplementation(action);
+    method_setImplementation(begin, (IMP)BXPatchedOwnShouldBegin);
+    method_setImplementation(action, (IMP)BXPatchedOwnAction);
+    sBXDelegateHooked = YES;
+}
+
+#pragma mark - Complete application lists
+
+static void BXAddApp(NSMutableDictionary *byId, NSString *bid, NSString *name) {
+    if (![bid isKindOfClass:[NSString class]] || !bid.length) return;
+    if (![name isKindOfClass:[NSString class]] || !name.length) name = bid;
+    NSDictionary *old = byId[bid];
+    if (!old || ([old[@"name"] isEqualToString:bid] && ![name isEqualToString:bid]))
+        byId[bid] = @{ @"id": bid, @"name": name };
+}
+
+static id BXSend0(id object, const char *name) {
+    if (!object) return nil;
+    SEL sel = sel_registerName(name);
+    return [object respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(object, sel) : nil;
+}
+
+static void BXAddBundleAtPath(NSMutableDictionary *byId, NSString *path) {
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                          [path stringByAppendingPathComponent:@"Info.plist"]];
+    if (![info isKindOfClass:[NSDictionary class]]) return;
+    NSString *bid = info[@"CFBundleIdentifier"];
+    NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: bid;
+    @try {
+        NSBundle *bundle = [NSBundle bundleWithPath:path];
+        NSDictionary *localized = bundle.localizedInfoDictionary;
+        name = localized[@"CFBundleDisplayName"] ?: localized[@"CFBundleName"] ?: name;
+    } @catch (__unused NSException *e) { }
+    BXAddApp(byId, bid, name);
+}
+
+static void BXScanApps(NSMutableDictionary *byId) {
+    NSArray *roots = @[
+        @"/System/Applications", @"/Applications", @"/var/jb/Applications",
+        @"/System/Library/CoreServices", @"/System/Library/Input Methods",
+        @"/var/containers/Bundle/Application", @"/private/var/containers/Bundle/Application",
+        @"/var/mobile/Containers/Bundle/Application", @"/private/preboot/Applications",
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *root in roots) {
+        NSArray *children = [fm contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *child in children) {
+            if ([child hasPrefix:@"."]) continue;
+            NSString *path = [root stringByAppendingPathComponent:child];
+            if ([child hasSuffix:@".app"]) {
+                BXAddBundleAtPath(byId, path);
+            } else {
+                for (NSString *inner in [fm contentsOfDirectoryAtPath:path error:nil] ?: @[])
+                    if ([inner hasSuffix:@".app"])
+                        BXAddBundleAtPath(byId, [path stringByAppendingPathComponent:inner]);
+            }
+        }
+    }
+}
+
+static NSArray *BXAllApplications(void) {
+    NSMutableDictionary *byId = [NSMutableDictionary dictionary];
+    id published = BXReadValue(@"com.colorblack.bottomx.applist", @"apps");
+    if ([published isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *app in (NSArray *)published)
+            if ([app isKindOfClass:[NSDictionary class]]) BXAddApp(byId, app[@"id"], app[@"name"]);
+    }
+    @try {
+        Class cls = objc_getClass("LSApplicationWorkspace");
+        id workspace = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("defaultWorkspace")) : nil;
+        const char *selectors[] = { "allInstalledApplications", "allApplications", "allVisibleApplications" };
+        for (size_t i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+            id apps = BXSend0(workspace, selectors[i]);
+            if (![apps isKindOfClass:[NSArray class]]) continue;
+            for (id app in (NSArray *)apps) {
+                @try { BXAddApp(byId, BXSend0(app, "bundleIdentifier"), BXSend0(app, "localizedName")); }
+                @catch (__unused NSException *e) { }
+            }
+        }
+    } @catch (__unused NSException *e) { }
+    BXScanApps(byId);
+    NSArray *apps = [byId allValues];
+    return [apps sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+}
+
+@interface BXSearchUpdater : NSObject <UISearchResultsUpdating>
+@property(nonatomic, weak) id target;
+@end
+@implementation BXSearchUpdater
+- (void)updateSearchResultsForSearchController:(UISearchController *)sc {
+    if (!self.target) return;
+    objc_setAssociatedObject(self.target, &kBXQueryKey, sc.searchBar.text ?: @"", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [self.target performSelector:@selector(reloadSpecifiers)];
+}
+@end
+
+static NSString *BXDomainForController(id me, NSString **keyOut) {
+    NSString *domain = nil, *key = nil;
+    @try {
+        id sp = [me performSelector:@selector(specifier)];
+        domain = [sp propertyForKey:@"defaults"];
+        key = [sp propertyForKey:@"key"];
+    } @catch (__unused NSException *e) { }
+    if (![domain isKindOfClass:[NSString class]] || !domain.length) {
+        NSString *title = [me title] ?: @"";
+        BOOL pancake = [title localizedCaseInsensitiveContainsString:@"pancake"];
+        domain = pancake ? @"com.anthopak.pancake" : @"com.25mao.leftPanPrefs";
+        key = pancake ? @"blacklistedApps" : @"selectedApplications";
+    }
+    if (keyOut) *keyOut = key;
+    return domain;
+}
+
+static NSArray *BXBuildAppSpecifiers(id me) {
+    NSString *key = nil;
+    NSString *domain = BXDomainForController(me, &key);
+    NSSet *selected = BXReadIDSet(domain, key);
+    objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSArray *apps = BXAllApplications();
+    NSString *query = objc_getAssociatedObject(me, &kBXQueryKey) ?: @"";
+    NSString *lower = query.lowercaseString;
+    NSMutableArray *specs = [NSMutableArray array];
+    PSSpecifier *group = [PSSpecifier groupSpecifierWithName:
+        [NSString stringWithFormat:@"全部应用（含系统 App，共 %lu 个）", (unsigned long)apps.count]];
+    [group setProperty:@"打开开关 = 在该 App 内停用对应手势。支持搜索名称或 Bundle ID。"
+               forKey:@"footerText"];
+    [specs addObject:group];
+    for (NSDictionary *app in apps) {
+        NSString *bid = app[@"id"], *name = app[@"name"];
+        if (lower.length && ![name.lowercaseString containsString:lower] &&
+            ![bid.lowercaseString containsString:lower]) continue;
+        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name target:me
+            set:@selector(bx420Set:forSpecifier:) get:@selector(bx420Get:)
+            detail:nil cell:PSSwitchCell edit:nil];
+        [row setProperty:bid forKey:@"bx420Bid"];
+        [row setProperty:domain forKey:@"bx420Domain"];
+        [row setProperty:key forKey:@"bx420Key"];
+        [specs addObject:row];
+    }
+    if ([me isKindOfClass:[UIViewController class]]) {
+        UIViewController *vc = (UIViewController *)me;
+        if (!vc.navigationItem.searchController) {
+            UISearchController *sc = [[UISearchController alloc] initWithSearchResultsController:nil];
+            sc.obscuresBackgroundDuringPresentation = NO;
+            sc.searchBar.placeholder = @"搜索 App 名称或 Bundle ID";
+            BXSearchUpdater *updater = [[BXSearchUpdater alloc] init];
+            updater.target = me;
+            sc.searchResultsUpdater = updater;
+            objc_setAssociatedObject(me, &kBXUpdaterKey, updater, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(me, &kBXSearchKey, sc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            vc.navigationItem.searchController = sc;
+            vc.definesPresentationContext = YES;
+        }
+    }
+    return specs;
+}
+
+static NSNumber *BXGetApp(id me, PSSpecifier *sp) {
+    NSSet *selected = objc_getAssociatedObject(me, &kBXSelectionKey);
+    NSString *bid = [sp propertyForKey:@"bx420Bid"];
+    if (!selected) selected = BXReadIDSet([sp propertyForKey:@"bx420Domain"], [sp propertyForKey:@"bx420Key"]);
+    return @([selected containsObject:bid]);
+}
+
+static void BXSetApp(id me, NSNumber *value, PSSpecifier *sp) {
+    NSString *bid = [sp propertyForKey:@"bx420Bid"];
+    NSString *domain = [sp propertyForKey:@"bx420Domain"];
+    NSString *key = [sp propertyForKey:@"bx420Key"];
+    NSMutableSet *selected = [BXReadIDSet(domain, key) mutableCopy];
+    if (value.boolValue) [selected addObject:bid]; else [selected removeObject:bid];
+    objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BXWriteIDs(domain, key, selected);
+}
+
+static void BXSearchText(id me, UISearchController *sc) {
+    objc_setAssociatedObject(me, &kBXQueryKey, sc.searchBar.text ?: @"", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [me performSelector:@selector(reloadSpecifiers)];
+}
+
+static void BXHookPreferenceList(void) {
+    if (sBXPrefsHooked) return;
+    Class cls = objc_getClass("BXIntegratedAppListController");
+    if (!cls) return;
+    IMP specsIMP = imp_implementationWithBlock(^NSArray *(id me) { return BXBuildAppSpecifiers(me); });
+    /* class_addMethod 返回 NO 才表示本类已有实现；继承的方法必须在本类覆盖，
+     * 不能直接 method_setImplementation 修改 PSListController 父类。 */
+    if (!class_addMethod(cls, @selector(specifiers), specsIMP, "@@:")) {
+        Method specs = class_getInstanceMethod(cls, @selector(specifiers));
+        if (specs) method_setImplementation(specs, specsIMP);
+    }
+    IMP getIMP = imp_implementationWithBlock(^NSNumber *(id me, PSSpecifier *sp) { return BXGetApp(me, sp); });
+    IMP setIMP = imp_implementationWithBlock(^void(id me, NSNumber *value, PSSpecifier *sp) {
+        BXSetApp(me, value, sp);
+    });
+    IMP searchIMP = imp_implementationWithBlock(^void(id me, UISearchController *sc) { BXSearchText(me, sc); });
+    class_addMethod(cls, @selector(bx420Get:), getIMP, "@@:@");
+    class_addMethod(cls, @selector(bx420Set:forSpecifier:), setIMP, "v@:@@");
+    SEL search = @selector(updateSearchResultsForSearchController:);
+    if (!class_addMethod(cls, search, searchIMP, "v@:@")) {
+        Method searchMethod = class_getInstanceMethod(cls, search);
+        if (searchMethod) method_setImplementation(searchMethod, searchIMP);
+    }
+    objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    sBXPrefsHooked = YES;
+    BXLog(@"BX420Fix v1 app-list controller patched (system apps included)");
+}
+
+#pragma mark - Install
+
+static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
+                              CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sBXActiveGesture = nil;
+        sBXActiveAt = 0;
+        BXApplyGestureStates();
+    });
+}
+
+__attribute__((constructor)) static void BXInit(void) {
+    @autoreleasepool {
+        NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
+        if ([[NSBundle mainBundle].bundlePath hasSuffix:@".appex"] ||
+            [bid containsString:@"MessagesNotificationViewService"]) return;
+        if (!sBXGestures) sBXGestures = [NSHashTable weakObjectsHashTable];
+        if (!sBXDisabledByUs) sBXDisabledByUs = [NSHashTable weakObjectsHashTable];
+        CFNotificationCenter center = CFNotificationCenterGetDarwinNotifyCenter();
+        const CFStringRef names[] = {
+            CFSTR("com.colorblack.bottomx.settings.changed"),
+            CFSTR("com.anthopak.pancake/ReloadPrefs"),
+            CFSTR("com.anthopak.pancake.registerPrefs"),
+            CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"),
+            CFSTR("com.king.globalback.integrated.changed"),
+        };
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+            CFNotificationCenterAddObserver(center, NULL, BXSettingsChanged, names[i], NULL,
+                                            CFNotificationSuspensionBehaviorDeliverImmediately);
+        BOOL preferences = [bid isEqualToString:@"com.apple.Preferences"];
+        for (NSNumber *delay in @[@0.2, @1.0, @2.5, @5.0, @8.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                BXHookProviderSetters();
+                BXHookHandleNavigationTransition();
+                BXHookOwnDelegate();
+                if (preferences) BXHookPreferenceList();
+            });
+        }
+        BXLog([NSString stringWithFormat:@"BX420Fix v1 loaded bid=%@", bid]);
+    }
+}
