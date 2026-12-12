@@ -157,7 +157,7 @@ static void BXSyncLeftPanEnabled(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
     CFPropertyListRef raw = CFPreferencesCopyAppValue(CFSTR("enabled"), (__bridge CFStringRef)domain);
     if (!raw) {
-        BXLog(@"BX420Fix v2 leftPan enabled value missing");
+        BXLog(@"BX420Fix v3 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = [(__bridge id)raw copy];
@@ -178,7 +178,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v2 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v3 leftPan enabled synced=%@", enabled]);
 }
 
 static void BXPostChange(NSString *domain) {
@@ -583,7 +583,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v2 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v3 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -601,7 +601,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v2 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v3 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -639,7 +639,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v2 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v3 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -736,7 +736,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v2 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v3 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -754,11 +754,6 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
         sBXActiveAt = 0;
         BXApplyGestureStates();
     });
-}
-
-static void BXAppListRefresh(CFNotificationCenterRef center, void *observer,
-                             CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{ BXPublishApplications(); });
 }
 
 __attribute__((constructor)) static void BXInit(void) {
@@ -779,26 +774,16 @@ __attribute__((constructor)) static void BXInit(void) {
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
             CFNotificationCenterAddObserver(center, NULL, BXSettingsChanged, names[i], NULL,
                                             CFNotificationSuspensionBehaviorDeliverImmediately);
-        BOOL preferences = [bid isEqualToString:@"com.apple.Preferences"];
-        BOOL springboard = [bid isEqualToString:@"com.apple.springboard"];
-        if (springboard) {
-            CFNotificationCenterAddObserver(center, NULL, BXAppListRefresh,
-                CFSTR("com.king.globalback.integrated.applist.reload"), NULL,
-                CFNotificationSuspensionBehaviorDeliverImmediately);
-            for (NSNumber *delay in @[@1.0, @4.0, @10.0]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ BXPublishApplications(); });
-            }
-        }
+        /* 底包 BXBLPageHost 已能生成含系统 App 的完整行；本补丁只协调手势，
+         * 不再替换 specifiers、搜索控制器或发布第二份 App 列表。 */
         for (NSNumber *delay in @[@0.2, @1.0, @2.5, @5.0, @8.0]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 BXHookProviderSetters();
                 BXHookHandleNavigationTransition();
                 BXHookOwnDelegate();
-                if (preferences) BXHookPreferenceList();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v2 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v3 loaded bid=%@", bid]);
     }
 }
