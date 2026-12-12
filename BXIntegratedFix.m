@@ -154,14 +154,12 @@ static void BXNotifyPanCakeReload(void) {
 
 static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
-    CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
-    CFPropertyListRef raw = CFPreferencesCopyAppValue(CFSTR("enabled"), (__bridge CFStringRef)domain);
-    if (!raw) {
-        BXLog(@"BX420Fix v5 leftPan enabled value missing");
+    id value = BXReadValue(domain, @"enabled");
+    if (![value respondsToSelector:@selector(boolValue)]) {
+        BXLog(@"BX420Fix v6 leftPan enabled value missing");
         return;
     }
-    NSNumber *enabled = [(__bridge id)raw copy];
-    CFRelease(raw);
+    NSNumber *enabled = @([value boolValue]);
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
@@ -178,7 +176,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v5 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v6 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -228,7 +226,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v5 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v6 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -267,6 +265,37 @@ static void BXNotifyHealed(NSUInteger changed) {
     }
     if (changed & 4)
         CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.settings.changed"), NULL, NULL, YES);
+}
+
+static NSInteger BXCollectionCount(id value) {
+    if ([value isKindOfClass:[NSArray class]] || [value isKindOfClass:[NSSet class]] ||
+        [value isKindOfClass:[NSDictionary class]]) return (NSInteger)[value count];
+    return -1;
+}
+
+static void BXLogPreferenceSnapshot(void) {
+    NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
+    id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
+    BXLog([NSString stringWithFormat:
+        @"BX420Fix v6 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        bid,
+        BXReadValue(@"com.anthopak.pancake", @"enabled"),
+        BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
+        BXReadValue(@"com.anthopak.pancake", @"restorePreviousVCEnabled"), (long)BXCollectionCount(pcBlack),
+        BXReadValue(@"com.25mao.leftPanPrefs", @"enabled"),
+        BXReadValue(@"com.25mao.leftPanPrefs", @"filterMode"), (long)BXCollectionCount(lpBlack),
+        BXReadValue(@"com.colorblack.bottomx", @"GlobalSwipeBackEnabled"),
+        BXReadValue(@"com.colorblack.bottomx", @"EdgeSwipeBackEnabled")]);
+}
+
+static void BXRefreshProviders(void) {
+    BXSyncLeftPanEnabled();
+    BXNotifyPanCakeReload();
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterPostNotification(center, CFSTR("com.anthopak.pancake/ReloadPrefs"), NULL, NULL, YES);
+    CFNotificationCenterPostNotification(center, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), NULL, NULL, YES);
+    CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.settings.changed"), NULL, NULL, YES);
 }
 
 static void BXPostChange(NSString *domain) {
@@ -360,6 +389,14 @@ static BOOL BXGateGesture(UIGestureRecognizer *g, BXOwner owner) {
         }
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
+    }
+    if (sBXActiveGesture != g && [g isKindOfClass:[UIPanGestureRecognizer class]] &&
+        (owner == BXOwnerBXGlobal || owner == BXOwnerBXEdge)) {
+        CGPoint t = [(UIPanGestureRecognizer *)g translationInView:g.view];
+        CGFloat ax = fabs(t.x), ay = fabs(t.y);
+        BOOL correctDirection = owner == BXOwnerBXGlobal ? t.x > 0 : t.x < 0;
+        /* 原全局 pan 纵向滚动也会 Began；未形成水平返回前不得抢占其他提供方。 */
+        if (ax < 8.0 || ax < ay * 1.2 || !correctDirection) return YES;
     }
     sBXActiveGesture = g;
     sBXActiveAt = now;
@@ -491,12 +528,15 @@ static void BXHookProviderSetters(void) {
                 BXOwner owner = setters[k].owner;
                 IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
                     if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
-                    if ([g isKindOfClass:[UIGestureRecognizer class]])
+                    if ([g isKindOfClass:[UIGestureRecognizer class]]) {
                         BXTagGesture(g, owner);
+                        BXLog([NSString stringWithFormat:@"BX420Fix v6 provider assigned owner=%ld gesture=%@ enabled=%d",
+                               (long)owner, NSStringFromClass([g class]), g.enabled]);
+                    }
                 });
                 method_setImplementation(method, replacement);
                 [hooked addObject:key];
-                BXLog([NSString stringWithFormat:@"BX420Fix v5 provider hook %@ %s",
+                BXLog([NSString stringWithFormat:@"BX420Fix v6 provider hook %@ %s",
                        NSStringFromClass(cls), setters[k].name]);
             }
         }
@@ -526,12 +566,15 @@ static void BXHookHandleNavigationTransition(void) {
                                 BXOwnerForThirdParty(me, g) : BXOwnerUnknown;
                 BOOL pass = YES;
                 if (owner != BXOwnerUnknown) pass = BXGateGesture(g, owner);
+                if (g.state == UIGestureRecognizerStateBegan && owner != BXOwnerUnknown)
+                    BXLog([NSString stringWithFormat:@"BX420Fix v6 action Began owner=%ld pass=%d target=%@ gesture=%@",
+                           (long)owner, pass, NSStringFromClass([me class]), NSStringFromClass([g class])]);
                 if (pass && original) ((void (*)(id, SEL, id))original)(me, selector, g);
                 if (owner != BXOwnerUnknown) BXFinishGesture(g);
             });
             method_setImplementation(methods[j], replacement);
             [hooked addObject:key];
-            BXLog([NSString stringWithFormat:@"BX420Fix v5 transition hook %@", NSStringFromClass(cls)]);
+            BXLog([NSString stringWithFormat:@"BX420Fix v6 transition hook %@", NSStringFromClass(cls)]);
         }
         free(methods);
     }
@@ -544,8 +587,11 @@ static BXOwner BXOwnerForOwnPan(UIPanGestureRecognizer *pan) {
     UIView *view = pan.view;
     CGPoint translation = [pan translationInView:view];
     CGPoint point = [pan locationInView:view];
-    BOOL edge = translation.x < -0.5 ||
-                (fabs(translation.x) <= 0.5 && point.x > CGRectGetWidth(view.bounds) - 80.0);
+    BOOL edge;
+    if (view && CGRectGetWidth(view.bounds) > 0.0)
+        edge = point.x >= CGRectGetWidth(view.bounds) - 80.0;
+    else
+        edge = translation.x < -0.5;
     return edge ? BXOwnerBXEdge : BXOwnerBXGlobal;
 }
 
@@ -668,7 +714,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v5 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v6 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -686,7 +732,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v5 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v6 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -724,7 +770,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v5 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v6 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -821,7 +867,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v5 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v6 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -859,6 +905,7 @@ __attribute__((constructor)) static void BXInit(void) {
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
                 NSUInteger restored = BXHealPreferences();
                 if (restored) BXNotifyHealed(restored);
+                BXRefreshProviders();
             }];
         CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
         const CFStringRef names[] = {
@@ -871,6 +918,12 @@ __attribute__((constructor)) static void BXInit(void) {
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
             CFNotificationCenterAddObserver(center, NULL, BXSettingsChanged, names[i], NULL,
                                             CFNotificationSuspensionBehaviorDeliverImmediately);
+        for (NSNumber *delay in @[@0.6, @2.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ BXRefreshProviders(); });
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ BXLogPreferenceSnapshot(); });
         /* 底包 BXBLPageHost 已能生成含系统 App 的完整行；本补丁只协调手势，
          * 不再替换 specifiers、搜索控制器或发布第二份 App 列表。 */
         for (NSNumber *delay in @[@0.2, @1.0, @2.5, @5.0, @8.0]) {
@@ -881,6 +934,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v5 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v6 loaded bid=%@", bid]);
     }
 }
