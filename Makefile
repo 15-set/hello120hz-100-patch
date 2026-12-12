@@ -11,7 +11,7 @@ CFLAGS := -isysroot "$(SDK)" -dynamiclib -fobjc-arc -fblocks -O2 \
           -x objective-c++ -std=c++17 -I$(STUBS) \
           -Wl,-undefined,dynamic_lookup \
           -Wl,-install_name,@loader_path/$(NAME).dylib \
-          -framework Foundation -framework CoreFoundation -framework UIKit
+          -framework Foundation -framework CoreFoundation -framework UIKit -framework QuartzCore
 
 all: $(DYLIB)
 
@@ -24,6 +24,9 @@ build/$(NAME)-arm64e.dylib: $(SRC) $(wildcard $(STUBS)/Preferences/*.h)
 	$(CC) -target arm64-apple-ios$(IOS) $(CFLAGS) -o $@ $(SRC)
 
 $(DYLIB): build/$(NAME)-arm64.dylib build/$(NAME)-arm64e.dylib
+	file $^
+	lipo -info build/$(NAME)-arm64.dylib
+	lipo -info build/$(NAME)-arm64e.dylib
 	lipo -create $^ -output $@
 	@if command -v ldid >/dev/null 2>&1; then ldid -S $@; else codesign -f -s - $@; fi
 
