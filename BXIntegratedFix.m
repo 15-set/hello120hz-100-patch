@@ -157,7 +157,7 @@ static void BXSyncLeftPanEnabled(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
     CFPropertyListRef raw = CFPreferencesCopyAppValue(CFSTR("enabled"), (__bridge CFStringRef)domain);
     if (!raw) {
-        BXLog(@"BX420Fix v3 leftPan enabled value missing");
+        BXLog(@"BX420Fix v4 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = [(__bridge id)raw copy];
@@ -178,7 +178,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v3 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v4 leftPan enabled synced=%@", enabled]);
 }
 
 static void BXPostChange(NSString *domain) {
@@ -227,20 +227,6 @@ static BXOwner BXTaggedOwner(id obj) {
     return value ? (BXOwner)value.integerValue : BXOwnerUnknown;
 }
 
-static void BXApplyGestureStates(void) {
-    for (UIGestureRecognizer *g in [sBXGestures allObjects]) {
-        BXOwner owner = BXTaggedOwner(g);
-        BOOL allowed = BXOwnerAllowed(owner);
-        if (!allowed && g.enabled) {
-            [sBXDisabledByUs addObject:g];
-            [g setEnabled:NO];
-        } else if (allowed && [sBXDisabledByUs containsObject:g]) {
-            [g setEnabled:YES];
-            [sBXDisabledByUs removeObject:g];
-        }
-    }
-}
-
 static BOOL BXIsTerminal(UIGestureRecognizerState state) {
     return state == UIGestureRecognizerStateEnded ||
            state == UIGestureRecognizerStateCancelled ||
@@ -249,33 +235,46 @@ static BOOL BXIsTerminal(UIGestureRecognizerState state) {
 
 static BOOL BXGateGesture(UIGestureRecognizer *g, BXOwner owner) {
     if (!g) return YES;
+    (void)owner; /* 开关和黑名单由原提供方判断，这里只仲裁已开始的动作。 */
     UIGestureRecognizerState state = g.state;
-    NSNumber *suppressed = objc_getAssociatedObject(g, &kBXSuppressedKey);
-    if (suppressed.boolValue) {
-        if (BXIsTerminal(state)) {
-            objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (state == UIGestureRecognizerStatePossible) {
+        if (sBXActiveGesture == g) {
+            sBXActiveGesture = nil;
+            sBXActiveAt = 0;
         }
-        return NO;
+        objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return YES;
     }
+    BOOL suppressed = [objc_getAssociatedObject(g, &kBXSuppressedKey) boolValue];
+    if (BXIsTerminal(state)) {
+        if (sBXActiveGesture == g) {
+            sBXActiveGesture = nil;
+            sBXActiveAt = 0;
+        }
+        objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return !suppressed;
+    }
+    if (state != UIGestureRecognizerStateBegan && state != UIGestureRecognizerStateChanged)
+        return !suppressed;
+    if (suppressed) return NO;
 
-    NSNumber *decision = objc_getAssociatedObject(g, &kBXDecisionKey);
-    if (!decision || state == UIGestureRecognizerStateBegan) {
-        BOOL allowed = owner == BXOwnerStock || BXOwnerAllowed(owner);
-        decision = @(allowed);
-        objc_setAssociatedObject(g, &kBXDecisionKey, decision, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!decision.boolValue || (sBXActiveGesture && sBXActiveGesture != g && now - sBXActiveAt < 2.0)) {
-        objc_setAssociatedObject(g, &kBXSuppressedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (BXIsTerminal(state)) {
-            objc_setAssociatedObject(g, &kBXSuppressedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(g, &kBXDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIGestureRecognizer *active = sBXActiveGesture;
+    if (active && active != g) {
+        UIGestureRecognizerState activeState = active.state;
+        BOOL activeRunning = activeState == UIGestureRecognizerStateBegan ||
+                             activeState == UIGestureRecognizerStateChanged;
+        if (activeRunning && now - sBXActiveAt < 2.0) {
+            objc_setAssociatedObject(g, &kBXSuppressedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return NO;
         }
-        return NO;
+        sBXActiveGesture = nil;
+        sBXActiveAt = 0;
     }
-    if (!sBXActiveGesture || now - sBXActiveAt >= 2.0) sBXActiveGesture = g;
-    if (sBXActiveGesture == g) sBXActiveAt = now;
+    sBXActiveGesture = g;
+    sBXActiveAt = now;
     return YES;
 }
 
@@ -404,13 +403,8 @@ static void BXHookProviderSetters(void) {
                 BXOwner owner = setters[k].owner;
                 IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
                     if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
-                    if ([g isKindOfClass:[UIGestureRecognizer class]]) {
+                    if ([g isKindOfClass:[UIGestureRecognizer class]])
                         BXTagGesture(g, owner);
-                        if (!BXOwnerAllowed(owner) && g.enabled) {
-                            [sBXDisabledByUs addObject:g];
-                            [g setEnabled:NO];
-                        }
-                    }
                 });
                 method_setImplementation(method, replacement);
                 [hooked addObject:key];
@@ -470,7 +464,7 @@ static BOOL BXPatchedOwnShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g) {
     if (!result || ![g isKindOfClass:[UIPanGestureRecognizer class]]) return result;
     BXOwner owner = BXOwnerForOwnPan((UIPanGestureRecognizer *)g);
     BXTagGesture(g, owner);
-    return BXOwnerAllowed(owner);
+    return YES;
 }
 
 static void BXPatchedOwnAction(id self, SEL _cmd, UIPanGestureRecognizer *g) {
@@ -583,7 +577,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v3 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v4 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -601,7 +595,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v3 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v4 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -639,7 +633,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v3 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v4 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -736,7 +730,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v3 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v4 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -752,7 +746,7 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
-        BXApplyGestureStates();
+        [sBXDisabledByUs removeAllObjects];
     });
 }
 
@@ -784,6 +778,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v3 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v4 loaded bid=%@", bid]);
     }
 }
