@@ -26,6 +26,7 @@ static const char kBXSearchKey = 'c';
 static const char kBXUpdaterKey = 'u';
 static const char kBXSelectionKey = 'l';
 static const char kBXPrefPatchedKey = 'p';
+static const char kBXRetryKey = 'r';
 
 static NSHashTable *sBXGestures;
 static NSHashTable *sBXDisabledByUs;
@@ -141,18 +142,51 @@ static BOOL BXOwnerAllowed(BXOwner owner) {
     }
 }
 
+static void BXNotifyPanCakeReload(void) {
+    @try {
+        Class cls = objc_getClass("NSDistributedNotificationCenter");
+        id nc = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("defaultCenter")) : nil;
+        if (nc) ((void (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(nc,
+            sel_registerName("postNotificationName:object:userInfo:deliverImmediately:"),
+            @"com.anthopak.pancake.registerPrefs", nil, nil, YES);
+    } @catch (__unused NSException *e) { }
+}
+
+static void BXSyncLeftPanEnabled(void) {
+    NSString *domain = @"com.25mao.leftPanPrefs";
+    CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
+    CFPropertyListRef raw = CFPreferencesCopyAppValue(CFSTR("enabled"), (__bridge CFStringRef)domain);
+    if (!raw) {
+        BXLog(@"BX420Fix v2 leftPan enabled value missing");
+        return;
+    }
+    NSNumber *enabled = [(__bridge id)raw copy];
+    CFRelease(raw);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
+        NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (disk) [dict addEntriesFromDictionary:disk];
+    }
+    NSDictionary *current = [ud persistentDomainForName:domain];
+    if (current) [dict addEntriesFromDictionary:current];
+    dict[@"enabled"] = enabled;
+    [ud setPersistentDomain:dict forName:domain];
+    [ud synchronize];
+    for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
+        NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
+        @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
+    }
+    BXLog([NSString stringWithFormat:@"BX420Fix v2 leftPan enabled synced=%@", enabled]);
+}
+
 static void BXPostChange(NSString *domain) {
     CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
     CFNotificationCenterPostNotification(center, CFSTR("com.king.globalback.integrated.changed"), NULL, NULL, YES);
     if ([domain isEqualToString:@"com.anthopak.pancake"]) {
         CFNotificationCenterPostNotification(center, CFSTR("com.anthopak.pancake/ReloadPrefs"), NULL, NULL, YES);
-        @try {
-            Class cls = objc_getClass("NSDistributedNotificationCenter");
-            id nc = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("defaultCenter")) : nil;
-            if (nc) ((void (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(nc,
-                sel_registerName("postNotificationName:object:userInfo:deliverImmediately:"),
-                @"com.anthopak.pancake.registerPrefs", nil, nil, YES);
-        } @catch (__unused NSException *e) { }
+        BXNotifyPanCakeReload();
     } else if ([domain isEqualToString:@"com.25mao.leftPanPrefs"]) {
         CFNotificationCenterPostNotification(center, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), NULL, NULL, YES);
     } else {
@@ -516,12 +550,14 @@ static void BXScanApps(NSMutableDictionary *byId) {
     }
 }
 
-static NSArray *BXAllApplications(void) {
+static NSArray *BXAllApplications(BOOL includePublished) {
     NSMutableDictionary *byId = [NSMutableDictionary dictionary];
-    id published = BXReadValue(@"com.colorblack.bottomx.applist", @"apps");
-    if ([published isKindOfClass:[NSArray class]]) {
-        for (NSDictionary *app in (NSArray *)published)
-            if ([app isKindOfClass:[NSDictionary class]]) BXAddApp(byId, app[@"id"], app[@"name"]);
+    if (includePublished) {
+        id published = BXReadValue(@"com.colorblack.bottomx.applist", @"apps");
+        if ([published isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *app in (NSArray *)published)
+                if ([app isKindOfClass:[NSDictionary class]]) BXAddApp(byId, app[@"id"], app[@"name"]);
+        }
     }
     @try {
         Class cls = objc_getClass("LSApplicationWorkspace");
@@ -541,6 +577,32 @@ static NSArray *BXAllApplications(void) {
     return [apps sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
     }];
+}
+
+static void BXPublishApplications(void) {
+    if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
+    NSArray *apps = BXAllApplications(NO);
+    if (!apps.count) {
+        BXLog(@"BX420Fix v2 SpringBoard app enumeration returned zero; kept previous list");
+        return;
+    }
+    NSDictionary *published = @{ @"apps": apps };
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setPersistentDomain:published forName:@"com.colorblack.bottomx.applist"];
+    [ud synchronize];
+    CFPreferencesSetAppValue(CFSTR("apps"), (__bridge CFPropertyListRef)apps,
+                             CFSTR("com.colorblack.bottomx.applist"));
+    CFPreferencesAppSynchronize(CFSTR("com.colorblack.bottomx.applist"));
+    for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
+        NSString *path = [dir stringByAppendingPathComponent:@"com.colorblack.bottomx.applist.plist"];
+        @try {
+            [published writeToFile:path atomically:YES];
+            [[NSFileManager defaultManager] setAttributes:@{ NSFilePosixPermissions: @0644 }
+                                             ofItemAtPath:path error:nil];
+        } @catch (__unused NSException *e) { }
+    }
+    BXLog([NSString stringWithFormat:@"BX420Fix v2 SpringBoard published apps=%lu",
+           (unsigned long)apps.count]);
 }
 
 @interface BXSearchUpdater : NSObject <UISearchResultsUpdating>
@@ -576,7 +638,19 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSString *domain = BXDomainForController(me, &key);
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSArray *apps = BXAllApplications();
+    NSArray *apps = BXAllApplications(YES);
+    BXLog([NSString stringWithFormat:@"BX420Fix v2 app list domain=%@ count=%lu",
+           domain, (unsigned long)apps.count]);
+    if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
+        objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            CFSTR("com.king.globalback.integrated.applist.reload"), NULL, NULL, YES);
+        __weak id weakMe = me;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakMe performSelector:@selector(reloadSpecifiers)];
+        });
+    }
     NSString *query = objc_getAssociatedObject(me, &kBXQueryKey) ?: @"";
     NSString *lower = query.lowercaseString;
     NSMutableArray *specs = [NSMutableArray array];
@@ -662,18 +736,29 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v1 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v2 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
 
 static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
                               CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    BOOL pancake = name && (CFStringCompare(name, CFSTR("com.anthopak.pancake/ReloadPrefs"), 0) == kCFCompareEqualTo ||
+                            CFStringCompare(name, CFSTR("com.anthopak.pancake.registerPrefs"), 0) == kCFCompareEqualTo);
+    BOOL leftPan = name && CFStringCompare(name, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), 0) == kCFCompareEqualTo;
+    BOOL preferencesProcess = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (preferencesProcess && pancake) BXNotifyPanCakeReload();
+        if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
         BXApplyGestureStates();
     });
+}
+
+static void BXAppListRefresh(CFNotificationCenterRef center, void *observer,
+                             CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{ BXPublishApplications(); });
 }
 
 __attribute__((constructor)) static void BXInit(void) {
@@ -695,6 +780,16 @@ __attribute__((constructor)) static void BXInit(void) {
             CFNotificationCenterAddObserver(center, NULL, BXSettingsChanged, names[i], NULL,
                                             CFNotificationSuspensionBehaviorDeliverImmediately);
         BOOL preferences = [bid isEqualToString:@"com.apple.Preferences"];
+        BOOL springboard = [bid isEqualToString:@"com.apple.springboard"];
+        if (springboard) {
+            CFNotificationCenterAddObserver(center, NULL, BXAppListRefresh,
+                CFSTR("com.king.globalback.integrated.applist.reload"), NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+            for (NSNumber *delay in @[@1.0, @4.0, @10.0]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ BXPublishApplications(); });
+            }
+        }
         for (NSNumber *delay in @[@0.2, @1.0, @2.5, @5.0, @8.0]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
@@ -704,6 +799,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 if (preferences) BXHookPreferenceList();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v1 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v2 loaded bid=%@", bid]);
     }
 }
