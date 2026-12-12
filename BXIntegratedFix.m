@@ -142,7 +142,7 @@ static BOOL BXOwnerAllowed(BXOwner owner) {
 }
 
 static void BXPostChange(NSString *domain) {
-    CFNotificationCenter center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
     CFNotificationCenterPostNotification(center, CFSTR("com.king.globalback.integrated.changed"), NULL, NULL, YES);
     if ([domain isEqualToString:@"com.anthopak.pancake"]) {
         CFNotificationCenterPostNotification(center, CFSTR("com.anthopak.pancake/ReloadPrefs"), NULL, NULL, YES);
@@ -683,7 +683,7 @@ __attribute__((constructor)) static void BXInit(void) {
             [bid containsString:@"MessagesNotificationViewService"]) return;
         if (!sBXGestures) sBXGestures = [NSHashTable weakObjectsHashTable];
         if (!sBXDisabledByUs) sBXDisabledByUs = [NSHashTable weakObjectsHashTable];
-        CFNotificationCenter center = CFNotificationCenterGetDarwinNotifyCenter();
+        CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
         const CFStringRef names[] = {
             CFSTR("com.colorblack.bottomx.settings.changed"),
             CFSTR("com.anthopak.pancake/ReloadPrefs"),
