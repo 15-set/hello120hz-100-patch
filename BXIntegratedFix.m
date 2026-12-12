@@ -36,6 +36,9 @@ static IMP sBXOriginalShouldBegin;
 static IMP sBXOriginalBXAction;
 static BOOL sBXDelegateHooked;
 static BOOL sBXPrefsHooked;
+static IMP sBXOriginalFileHandleForWriting;
+static BOOL sBXLogSuppressionHooked;
+static dispatch_queue_t sBXHealQueue;
 
 static void BXLog(NSString *message) {
     @try {
@@ -44,7 +47,11 @@ static void BXLog(NSString *message) {
         if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
         if (!fh) return;
-        [fh seekToEndOfFile];
+        NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
+        if ([attributes[NSFileSize] unsignedLongLongValue] > 262144)
+            [fh truncateFileAtOffset:0];
+        else
+            [fh seekToEndOfFile];
         [fh writeData:[[message stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     } @catch (__unused NSException *e) { }
@@ -156,7 +163,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v6 leftPan enabled value missing");
+        BXLog(@"BX420Fix v7 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -176,7 +183,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v6 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v7 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -226,7 +233,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v6 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v7 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -267,6 +274,28 @@ static void BXNotifyHealed(NSUInteger changed) {
         CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.settings.changed"), NULL, NULL, YES);
 }
 
+static BOOL BXAnyPreferenceFileMissing(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *domain in @[@"com.anthopak.pancake", @"com.25mao.leftPanPrefs", @"com.colorblack.bottomx"]) {
+        NSArray *paths = BXPreferencePaths(domain);
+        BOOL standard = [fm fileExistsAtPath:paths[0]];
+        BOOL rootless = [fm fileExistsAtPath:paths[1]];
+        if ([domain isEqualToString:@"com.25mao.leftPanPrefs"] ? !standard : (!standard && !rootless))
+            return YES;
+    }
+    return NO;
+}
+
+static void BXSchedulePreferenceHeal(BOOL force) {
+    if (!sBXHealQueue)
+        sBXHealQueue = dispatch_queue_create("com.king.globalback.preferences.heal", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(sBXHealQueue, ^{
+        if (!force && !BXAnyPreferenceFileMissing()) return;
+        NSUInteger restored = BXHealPreferences();
+        if (restored) dispatch_async(dispatch_get_main_queue(), ^{ BXNotifyHealed(restored); });
+    });
+}
+
 static NSInteger BXCollectionCount(id value) {
     if ([value isKindOfClass:[NSArray class]] || [value isKindOfClass:[NSSet class]] ||
         [value isKindOfClass:[NSDictionary class]]) return (NSInteger)[value count];
@@ -278,7 +307,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v6 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v7 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -292,10 +321,6 @@ static void BXLogPreferenceSnapshot(void) {
 static void BXRefreshProviders(void) {
     BXSyncLeftPanEnabled();
     BXNotifyPanCakeReload();
-    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
-    CFNotificationCenterPostNotification(center, CFSTR("com.anthopak.pancake/ReloadPrefs"), NULL, NULL, YES);
-    CFNotificationCenterPostNotification(center, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), NULL, NULL, YES);
-    CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.settings.changed"), NULL, NULL, YES);
 }
 
 static void BXPostChange(NSString *domain) {
@@ -510,75 +535,53 @@ static void BXHookProviderSetters(void) {
         { "setScreenDismissPanGestureRecognizer:", BXOwnerLeftPan },
         { "setScreenEdgePanGestureRecognizer:", BXOwnerLeftPan },
     };
-    unsigned int count = 0;
-    Class *classes = objc_copyClassList(&count);
-    if (!classes) return;
-    for (unsigned int i = 0; i < count; i++) {
-        Class cls = classes[i];
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        for (unsigned int j = 0; j < methodCount; j++) {
-            SEL sel = method_getName(methods[j]);
-            for (size_t k = 0; k < sizeof(setters) / sizeof(setters[0]); k++) {
-                if (!sel_isEqual(sel, sel_registerName(setters[k].name))) continue;
-                NSString *key = [NSString stringWithFormat:@"%@|%s", NSStringFromClass(cls), setters[k].name];
-                if ([hooked containsObject:key]) continue;
-                Method method = methods[j];
-                IMP original = method_getImplementation(method);
-                BXOwner owner = setters[k].owner;
-                IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
-                    if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
-                    if ([g isKindOfClass:[UIGestureRecognizer class]]) {
-                        BXTagGesture(g, owner);
-                        BXLog([NSString stringWithFormat:@"BX420Fix v6 provider assigned owner=%ld gesture=%@ enabled=%d",
-                               (long)owner, NSStringFromClass([g class]), g.enabled]);
-                    }
-                });
-                method_setImplementation(method, replacement);
-                [hooked addObject:key];
-                BXLog([NSString stringWithFormat:@"BX420Fix v6 provider hook %@ %s",
-                       NSStringFromClass(cls), setters[k].name]);
-            }
+    Class targets[] = { [UIView class], [UINavigationController class] };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        Class cls = targets[i];
+        for (size_t k = 0; k < sizeof(setters) / sizeof(setters[0]); k++) {
+            SEL sel = sel_registerName(setters[k].name);
+            Method method = class_getInstanceMethod(cls, sel);
+            if (!method) continue;
+            NSString *key = [NSString stringWithFormat:@"%@|%s", NSStringFromClass(cls), setters[k].name];
+            if ([hooked containsObject:key]) continue;
+            IMP original = method_getImplementation(method);
+            BXOwner owner = setters[k].owner;
+            IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
+                if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
+                if ([g isKindOfClass:[UIGestureRecognizer class]]) BXTagGesture(g, owner);
+            });
+            method_setImplementation(method, replacement);
+            [hooked addObject:key];
         }
-        free(methods);
     }
-    free(classes);
 }
 
 static void BXHookHandleNavigationTransition(void) {
     static NSMutableSet *hooked;
     if (!hooked) hooked = [NSMutableSet set];
     SEL selector = sel_registerName("handleNavigationTransition:");
-    unsigned int count = 0;
-    Class *classes = objc_copyClassList(&count);
-    if (!classes) return;
-    for (unsigned int i = 0; i < count; i++) {
-        Class cls = classes[i];
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        for (unsigned int j = 0; j < methodCount; j++) {
-            if (!sel_isEqual(method_getName(methods[j]), selector)) continue;
-            NSString *key = [NSString stringWithFormat:@"%@", NSStringFromClass(cls)];
-            if ([hooked containsObject:key]) continue;
-            IMP original = method_getImplementation(methods[j]);
-            IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
-                BXOwner owner = [g isKindOfClass:[UIGestureRecognizer class]] ?
-                                BXOwnerForThirdParty(me, g) : BXOwnerUnknown;
-                BOOL pass = YES;
-                if (owner != BXOwnerUnknown) pass = BXGateGesture(g, owner);
-                if (g.state == UIGestureRecognizerStateBegan && owner != BXOwnerUnknown)
-                    BXLog([NSString stringWithFormat:@"BX420Fix v6 action Began owner=%ld pass=%d target=%@ gesture=%@",
-                           (long)owner, pass, NSStringFromClass([me class]), NSStringFromClass([g class])]);
-                if (pass && original) ((void (*)(id, SEL, id))original)(me, selector, g);
-                if (owner != BXOwnerUnknown) BXFinishGesture(g);
-            });
-            method_setImplementation(methods[j], replacement);
-            [hooked addObject:key];
-            BXLog([NSString stringWithFormat:@"BX420Fix v6 transition hook %@", NSStringFromClass(cls)]);
-        }
-        free(methods);
+    const char *names[] = { "_UINavigationInteractiveTransitionBase", "_UINavigationInteractiveTransition" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        Class cls = objc_getClass(names[i]);
+        if (!cls) continue;
+        Method method = class_getInstanceMethod(cls, selector);
+        if (!method) continue;
+        Class superCls = class_getSuperclass(cls);
+        if (superCls && class_getInstanceMethod(superCls, selector) == method) continue;
+        NSString *key = NSStringFromClass(cls);
+        if ([hooked containsObject:key]) continue;
+        IMP original = method_getImplementation(method);
+        IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
+            BXOwner owner = [g isKindOfClass:[UIGestureRecognizer class]] ?
+                            BXOwnerForThirdParty(me, g) : BXOwnerUnknown;
+            BOOL pass = YES;
+            if (owner != BXOwnerUnknown) pass = BXGateGesture(g, owner);
+            if (pass && original) ((void (*)(id, SEL, id))original)(me, selector, g);
+            if (owner != BXOwnerUnknown) BXFinishGesture(g);
+        });
+        method_setImplementation(method, replacement);
+        [hooked addObject:key];
     }
-    free(classes);
 }
 
 static BXOwner BXOwnerForOwnPan(UIPanGestureRecognizer *pan) {
@@ -625,6 +628,24 @@ static void BXHookOwnDelegate(void) {
     method_setImplementation(begin, (IMP)BXPatchedOwnShouldBegin);
     method_setImplementation(action, (IMP)BXPatchedOwnAction);
     sBXDelegateHooked = YES;
+}
+
+static id BXPatchedFileHandleForWriting(id self, SEL _cmd, NSString *path) {
+    if ([path isEqualToString:@"/var/mobile/Library/Preferences/com.colorblack.bottomx.swipeback.log"])
+        return nil;
+    if (sBXOriginalFileHandleForWriting)
+        return ((id (*)(id, SEL, id))sBXOriginalFileHandleForWriting)(self, _cmd, path);
+    return nil;
+}
+
+static void BXHookDebugLogSuppression(void) {
+    if (sBXLogSuppressionHooked) return;
+    Method method = class_getClassMethod([NSFileHandle class], @selector(fileHandleForWritingAtPath:));
+    if (!method) return;
+    sBXOriginalFileHandleForWriting = method_getImplementation(method);
+    if (!sBXOriginalFileHandleForWriting) return;
+    method_setImplementation(method, (IMP)BXPatchedFileHandleForWriting);
+    sBXLogSuppressionHooked = YES;
 }
 
 #pragma mark - Complete application lists
@@ -714,7 +735,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v6 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v7 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -732,7 +753,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v6 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v7 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -770,7 +791,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v6 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v7 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -867,7 +888,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v6 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v7 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -894,18 +915,11 @@ __attribute__((constructor)) static void BXInit(void) {
             [bid containsString:@"MessagesNotificationViewService"]) return;
         if (!sBXGestures) sBXGestures = [NSHashTable weakObjectsHashTable];
         if (!sBXDisabledByUs) sBXDisabledByUs = [NSHashTable weakObjectsHashTable];
-        NSUInteger healed = BXHealPreferences();
-        if (healed) {
-            for (NSNumber *delay in @[@0.3, @1.2]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ BXNotifyHealed(healed); });
-            }
-        }
+        BXSchedulePreferenceHeal(YES);
+        BXHookDebugLogSuppression();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
-                NSUInteger restored = BXHealPreferences();
-                if (restored) BXNotifyHealed(restored);
-                BXRefreshProviders();
+                BXSchedulePreferenceHeal(NO);
             }];
         CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
         const CFStringRef names[] = {
@@ -918,15 +932,11 @@ __attribute__((constructor)) static void BXInit(void) {
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
             CFNotificationCenterAddObserver(center, NULL, BXSettingsChanged, names[i], NULL,
                                             CFNotificationSuspensionBehaviorDeliverImmediately);
-        for (NSNumber *delay in @[@0.6, @2.0]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ BXRefreshProviders(); });
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ BXLogPreferenceSnapshot(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ BXRefreshProviders(); });
         /* 底包 BXBLPageHost 已能生成含系统 App 的完整行；本补丁只协调手势，
          * 不再替换 specifiers、搜索控制器或发布第二份 App 列表。 */
-        for (NSNumber *delay in @[@0.2, @1.0, @2.5, @5.0, @8.0]) {
+        for (NSNumber *delay in @[@0.2, @1.0, @3.0]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 BXHookProviderSetters();
@@ -934,6 +944,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v6 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v7 loaded bid=%@", bid]);
     }
 }
