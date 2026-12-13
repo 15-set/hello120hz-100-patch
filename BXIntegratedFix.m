@@ -42,19 +42,36 @@ static BOOL sBXLogSuppressionHooked;
 static dispatch_queue_t sBXHealQueue;
 static NSDictionary *sBXProviderRules;
 static BOOL sBXLoggedRulesReady;
+static NSSet *sBXGlobalBlackSet;
+static NSSet *sBXGlobalWhiteSet;
+static NSInteger sBXGlobalListSource;   /* 0=本进程读取 1=SpringBoard 广播 */
+static BOOL sBXSpringBoardLike;
+static BOOL sBXDistListsRegistered;
+static BOOL sBXLoggedHookStatus;
+
+/* 只保留日志尾部：旧实现超过阈值直接清空，会把 loaded/ready 全冲掉。 */
+static void BXTrimLog(NSString *path, NSFileManager *fm) {
+    @try {
+        NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
+        unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
+        if (size <= 262144) return;
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length > 131072) {
+            NSData *tail = [data subdataWithRange:NSMakeRange(data.length - 131072, 131072)];
+            [tail writeToFile:path atomically:NO];
+        }
+    } @catch (__unused NSException *e) { }
+}
 
 static void BXLog(NSString *message) {
     @try {
         NSString *path = @"/var/mobile/Library/Preferences/com.king.globalback.integrated.log";
         NSFileManager *fm = [NSFileManager defaultManager];
         if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        BXTrimLog(path, fm);
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
         if (!fh) return;
-        NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
-        if ([attributes[NSFileSize] unsignedLongLongValue] > 262144)
-            [fh truncateFileAtOffset:0];
-        else
-            [fh seekToEndOfFile];
+        [fh seekToEndOfFile];
         [fh writeData:[[message stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     } @catch (__unused NSException *e) { }
@@ -120,6 +137,10 @@ static NSSet *BXReadGlobalBlocklist(void) {
     return BXReadIDSet(@"com.colorblack.bottomx", @"UserBlocklist");
 }
 
+static NSSet *BXReadGlobalWhitelist(void) {
+    return BXReadIDSet(@"com.colorblack.bottomx", @"UserWhitelist");
+}
+
 static NSDictionary *BXReadProviderRules(void) {
     return @{
         @"globalEnabled": @(BXReadBool(@"com.colorblack.bottomx", @"GlobalSwipeBackEnabled", YES)),
@@ -128,11 +149,92 @@ static NSDictionary *BXReadProviderRules(void) {
         @"pcRestore": @(BXReadBool(@"com.anthopak.pancake", @"restorePreviousVCEnabled", YES)),
         @"lpEnabled": @(BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES)),
         @"lpFilter": @(BXReadInteger(@"com.25mao.leftPanPrefs", @"filterMode", 0)),
-        @"globalIDs": BXReadGlobalBlocklist(),
-        @"globalWhiteIDs": BXReadIDSet(@"com.colorblack.bottomx", @"UserWhitelist"),
         @"pcIDs": BXReadIDSet(@"com.anthopak.pancake", @"blacklistedApps"),
         @"lpIDs": BXReadIDSet(@"com.25mao.leftPanPrefs", @"selectedApplications"),
     };
+}
+
+/* ---------------- 全局名单跨进程分发 ----------------
+ * 工作版单插件的做法（二进制可证）：SpringBoard 读取 UserBlocklist/UserWhitelist 后
+ * 通过分布式通知 bl.set 广播，普通 App 只接收缓存。App 自己直接读全局域在部分
+ * 环境下拿不到数据，这正是整合版黑名单不生效的原因。 */
+
+static NSSet *BXIDSetFromValue(id raw) {
+    NSMutableSet *ids = [NSMutableSet set];
+    if ([raw isKindOfClass:[NSArray class]] || [raw isKindOfClass:[NSSet class]]) {
+        for (id bid in raw)
+            if ([bid isKindOfClass:[NSString class]]) [ids addObject:[bid lowercaseString]];
+    }
+    return ids;
+}
+
+static void BXApplyGlobalLists(NSSet *black, NSSet *white, NSInteger source) {
+    black = black ?: [NSSet set];
+    white = white ?: [NSSet set];
+    /* App 自己读到空名单时不覆盖已收到的广播，避免把有效数据抹掉。 */
+    if (source == 0 && !sBXSpringBoardLike && !black.count && !white.count &&
+        (sBXGlobalBlackSet.count || sBXGlobalWhiteSet.count)) return;
+    sBXGlobalBlackSet = black;
+    sBXGlobalWhiteSet = white;
+    sBXGlobalListSource = source;
+    if (!sBXLoggedRulesReady) {
+        sBXLoggedRulesReady = YES;
+        NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
+        BOOL blackHit = [black containsObject:bid];
+        BOOL whiteHit = [white containsObject:bid];
+        BXLog([NSString stringWithFormat:
+            @"BX420Fix v16 ready bid=%@ blocked=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld",
+            bid, blackHit && !whiteHit, blackHit, whiteHit,
+            (unsigned long)black.count, (unsigned long)white.count, (long)source]);
+    }
+}
+
+static void BXBroadcastGlobalLists(void) {
+    if (!sBXSpringBoardLike) return;
+    CFNotificationCenterRef center = CFNotificationCenterGetDistributedCenter();
+    if (!center) return;
+    NSSet *black = BXReadGlobalBlocklist();
+    NSSet *white = BXReadGlobalWhitelist();
+    NSDictionary *payload = @{ @"black": [black allObjects], @"white": [white allObjects] };
+    CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.bl.set"), NULL,
+                                         (__bridge CFDictionaryRef)payload, true);
+    BXApplyGlobalLists(black, white, 1);
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 broadcast bid=%@ black=%lu white=%lu",
+           [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
+           (unsigned long)black.count, (unsigned long)white.count]);
+}
+
+static void BXRequestGlobalLists(void) {
+    if (sBXSpringBoardLike) return;
+    CFNotificationCenterRef center = CFNotificationCenterGetDistributedCenter();
+    if (!center) return;
+    CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.bl.req"), NULL, NULL, true);
+}
+
+static void BXDistributedListsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                                      const void *object, CFDictionaryRef userInfo) {
+    if (!name) return;
+    if (CFStringCompare(name, CFSTR("com.colorblack.bottomx.bl.set"), 0) == kCFCompareEqualTo) {
+        NSDictionary *payload = (__bridge NSDictionary *)userInfo;
+        NSSet *black = BXIDSetFromValue(payload[@"black"]);
+        NSSet *white = BXIDSetFromValue(payload[@"white"]);
+        dispatch_async(dispatch_get_main_queue(), ^{ BXApplyGlobalLists(black, white, 1); });
+    } else if (CFStringCompare(name, CFSTR("com.colorblack.bottomx.bl.req"), 0) == kCFCompareEqualTo) {
+        if (!sBXSpringBoardLike) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ BXBroadcastGlobalLists(); });
+    }
+}
+
+static void BXRegisterDistributedLists(void) {
+    if (sBXDistListsRegistered) return;
+    sBXDistListsRegistered = YES;
+    CFNotificationCenterRef center = CFNotificationCenterGetDistributedCenter();
+    if (!center) return;
+    CFNotificationCenterAddObserver(center, NULL, BXDistributedListsChanged,
+        CFSTR("com.colorblack.bottomx.bl.set"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(center, NULL, BXDistributedListsChanged,
+        CFSTR("com.colorblack.bottomx.bl.req"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
 static void BXScheduleGlobalBlocklistReload(void) {
@@ -140,17 +242,13 @@ static void BXScheduleGlobalBlocklistReload(void) {
         sBXHealQueue = dispatch_queue_create("com.king.globalback.preferences.heal", DISPATCH_QUEUE_SERIAL);
     dispatch_async(sBXHealQueue, ^{
         NSDictionary *rules = BXReadProviderRules();
+        NSSet *black = BXReadGlobalBlocklist();
+        NSSet *white = BXReadGlobalWhitelist();
         dispatch_async(dispatch_get_main_queue(), ^{
             sBXProviderRules = rules;
-            NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
-            if (!sBXLoggedRulesReady) {
-                sBXLoggedRulesReady = YES;
-                BOOL black = [rules[@"globalIDs"] containsObject:bid];
-                BOOL white = [rules[@"globalWhiteIDs"] containsObject:bid];
-                BXLog([NSString stringWithFormat:@"BX420Fix v15 ready bid=%@ global=%d black=%d white=%d ids=%lu whiteIDs=%lu",
-                       bid, black && !white, black, white, (unsigned long)[rules[@"globalIDs"] count],
-                       (unsigned long)[rules[@"globalWhiteIDs"] count]]);
-            }
+            BXApplyGlobalLists(black, white, 0);
+            if (sBXSpringBoardLike) BXBroadcastGlobalLists();
+            else BXRequestGlobalLists();
         });
     });
 }
@@ -158,13 +256,12 @@ static void BXScheduleGlobalBlocklistReload(void) {
 static BOOL BXOwnerAllowed(BXOwner owner) {
     /* 后台缓存尚未就绪时仅第一次补读；正常手势只访问内存。 */
     if (!sBXProviderRules) sBXProviderRules = BXReadProviderRules();
+    NSSet *globalBlack = sBXGlobalBlackSet ?: BXReadGlobalBlocklist();
+    NSSet *globalWhite = sBXGlobalWhiteSet ?: BXReadGlobalWhitelist();
     NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
-    BOOL globalBlocked = [sBXProviderRules[@"globalIDs"] containsObject:bid] &&
-                         ![sBXProviderRules[@"globalWhiteIDs"] containsObject:bid];
+    BOOL globalBlocked = [globalBlack containsObject:bid] && ![globalWhite containsObject:bid];
     BOOL pcBlocked = [sBXProviderRules[@"pcIDs"] containsObject:bid];
     BOOL lpSelected = [sBXProviderRules[@"lpIDs"] containsObject:bid];
-    /* 整合页全局黑名单定义为停用本插件的全部返回手势，优先于各子名单。 */
-    if (owner != BXOwnerUnknown && owner != BXOwnerStock && globalBlocked) return NO;
     switch (owner) {
         case BXOwnerBXGlobal:
             return [sBXProviderRules[@"globalEnabled"] boolValue] && !globalBlocked;
@@ -199,9 +296,9 @@ static void BXLogDenied(BXOwner owner) {
     if ([logged containsObject:key]) return;
     [logged addObject:key];
     NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
-    BOOL black = [sBXProviderRules[@"globalIDs"] containsObject:bid];
-    BOOL white = [sBXProviderRules[@"globalWhiteIDs"] containsObject:bid];
-    BXLog([NSString stringWithFormat:@"BX420Fix v15 denied owner=%ld bid=%@ global=%d black=%d white=%d",
+    BOOL black = [sBXGlobalBlackSet containsObject:bid];
+    BOOL white = [sBXGlobalWhiteSet containsObject:bid];
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 denied owner=%ld bid=%@ global=%d black=%d white=%d",
            (long)owner, bid, black && !white, black, white]);
 }
 
@@ -219,7 +316,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v15 leftPan enabled value missing");
+        BXLog(@"BX420Fix v16 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -239,7 +336,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v15 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -289,7 +386,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v15 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -362,7 +459,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v15 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v16 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -693,17 +790,47 @@ static void BXPatchedOwnAction(id self, SEL _cmd, UIPanGestureRecognizer *g) {
 static void BXHookOwnDelegate(void) {
     if (sBXDelegateHooked) return;
     Class cls = objc_getClass("BXEdgePanV3Delegate");
-    if (!cls) return;
+    if (!cls) {
+        if (!sBXLoggedHookStatus) {
+            sBXLoggedHookStatus = YES;
+            BXLog([NSString stringWithFormat:@"BX420Fix v16 hook miss class bid=%@",
+                   [NSBundle mainBundle].bundleIdentifier ?: @""]);
+        }
+        return;
+    }
     Method begin = class_getInstanceMethod(cls, @selector(gestureRecognizerShouldBegin:));
     Method action = class_getInstanceMethod(cls, sel_registerName("bx_handlePanV3:"));
-    if (!begin || !action) return;
+    if (!begin || !action) {
+        if (!sBXLoggedHookStatus) {
+            sBXLoggedHookStatus = YES;
+            BXLog([NSString stringWithFormat:@"BX420Fix v16 hook miss method bid=%@ begin=%d action=%d",
+                   [NSBundle mainBundle].bundleIdentifier ?: @"", begin != NULL, action != NULL]);
+        }
+        return;
+    }
     sBXOriginalShouldBegin = method_getImplementation(begin);
     sBXOriginalBXAction = method_getImplementation(action);
     method_setImplementation(begin, (IMP)BXPatchedOwnShouldBegin);
     method_setImplementation(action, (IMP)BXPatchedOwnAction);
     sBXDelegateHooked = YES;
-    BXLog([NSString stringWithFormat:@"BX420Fix v15 own delegate hooked bid=%@",
+    sBXLoggedHookStatus = YES;
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 own delegate hooked bid=%@",
            [NSBundle mainBundle].bundleIdentifier ?: @""]);
+}
+
+/* 兜底：原模块可能晚于三次重试才创建 delegate 类，setDelegate: 时再尝试挂接。 */
+static void BXHookGestureDelegateSetter(void) {
+    static BOOL once;
+    if (once) return;
+    once = YES;
+    Method method = class_getInstanceMethod([UIGestureRecognizer class], @selector(setDelegate:));
+    if (!method) return;
+    IMP original = method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^void(UIGestureRecognizer *me, id delegate) {
+        if (original) ((void (*)(id, SEL, id))original)(me, @selector(setDelegate:), delegate);
+        BXHookOwnDelegate();
+    });
+    method_setImplementation(method, replacement);
 }
 
 static NSString *BXUnifiedLogPath(void) {
@@ -729,9 +856,7 @@ static id BXPatchedFileHandleForWriting(id self, SEL _cmd, NSString *path) {
         path = BXUnifiedLogPath();
         NSFileManager *fm = [NSFileManager defaultManager];
         if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
-        NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
-        if ([attributes[NSFileSize] unsignedLongLongValue] > 262144)
-            [@"" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+        BXTrimLog(path, fm);
     }
     /* 只重定向路径，不过滤或替换 writeData:，避免吞掉原模块日志。 */
     return ((id (*)(id, SEL, id))sBXOriginalFileHandleForWriting)(self, _cmd, path);
@@ -839,7 +964,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v15 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v16 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -857,7 +982,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v15 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -895,7 +1020,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v15 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v16 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -992,7 +1117,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v15 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v16 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -1020,9 +1145,14 @@ __attribute__((constructor)) static void BXInit(void) {
             [bid containsString:@"MessagesNotificationViewService"]) return;
         if (!sBXGestures) sBXGestures = [NSHashTable weakObjectsHashTable];
         if (!sBXDisabledByUs) sBXDisabledByUs = [NSHashTable weakObjectsHashTable];
+        NSString *lowerBid = [bid lowercaseString] ?: @"";
+        sBXSpringBoardLike = [lowerBid isEqualToString:@"com.apple.springboard"] ||
+                             [lowerBid isEqualToString:@"com.apple.preferences"];
+        BXRegisterDistributedLists();
         BXSchedulePreferenceHeal(YES);
         BXScheduleGlobalBlocklistReload();
         BXHookUnifiedLogging();
+        BXHookGestureDelegateSetter();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
                 BXSchedulePreferenceHeal(NO);
@@ -1062,6 +1192,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v15 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v16 loaded bid=%@ sb=%d", bid, sBXSpringBoardLike]);
     }
 }
