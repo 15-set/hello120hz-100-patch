@@ -166,7 +166,7 @@ static void BXNormalizeGlobalBlacklistSchema(void) {
     BXWriteGlobalValue(@"EffectiveMode", @"BlocklistOnly");
     BXWriteGlobalValue(@"UserBlocklist", @[]);
     BXWriteGlobalValue(@"GlobalBlacklistSchemaVersion", @1);
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), kBXChanged, NULL, NULL, YES);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.colorblack.bottomx.settings.changed"), NULL, NULL, YES);
     BXLog(@"BX420Fix v13 global blacklist reset; legacy values backed up");
 }
 
