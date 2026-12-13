@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <math.h>
+#include <stdlib.h>
 #import <dlfcn.h>
 
 /* iOS 公共 SDK 未导出分布式通知中心，直接引用符号会导致 dylib 绑定失败，
@@ -35,6 +36,7 @@ typedef NS_ENUM(NSInteger, BXOwner) {
     BXOwnerPanCakeGlobal,
     BXOwnerPanCakeRestore,
     BXOwnerLeftPan,
+    BXOwnerSileoFix,
     BXOwnerStock,
 };
 
@@ -252,7 +254,7 @@ static void BXApplyGlobalLists(NSSet *black, NSSet *white, NSInteger source) {
         NSString *whiteText = [[[white allObjects] sortedArrayUsingSelector:@selector(compare:)]
                                componentsJoinedByString:@","];
         BXLog([NSString stringWithFormat:
-            @"BX420Fix v38 ready bid=%@ blocked=%d sys=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld blackIds=%@ whiteIds=%@ all=%@",
+            @"BX420Fix v40 ready bid=%@ blocked=%d sys=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld blackIds=%@ whiteIds=%@ all=%@",
             bid, (systemApp || blackHit) && !whiteHit, systemApp, blackHit, whiteHit,
             (unsigned long)black.count, (unsigned long)white.count, (long)source,
             blackText, whiteText, BXProbeAllKeys(@"com.colorblack.bottomx")]);
@@ -289,7 +291,7 @@ static void BXDistributedListsChanged(CFNotificationCenterRef center, void *obse
         if (black.count != lastBlack || white.count != lastWhite) {
             lastBlack = black.count;
             lastWhite = white.count;
-            BXLog([NSString stringWithFormat:@"BX420Fix v38 lists recv bid=%@ black=%lu white=%lu",
+            BXLog([NSString stringWithFormat:@"BX420Fix v40 lists recv bid=%@ black=%lu white=%lu",
                    [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                    (unsigned long)black.count, (unsigned long)white.count]);
         }
@@ -411,6 +413,10 @@ static BOOL BXOwnerAllowed(BXOwner owner) {
         case BXOwnerPanCakeRestore:
             return [sBXProviderRules[@"pcEnabled"] boolValue] &&
                    [sBXProviderRules[@"pcRestore"] boolValue] && !pcBlocked;
+        case BXOwnerSileoFix:
+            /* Sileo 逐页修复库自己不读任何偏好，只能由协调层按“全局返回”开关和
+             * 全局黑名单拦截，否则关闭总开关后它仍会触发。 */
+            return [sBXProviderRules[@"globalEnabled"] boolValue] && !globalBlocked;
         case BXOwnerLeftPan: {
             if (![sBXProviderRules[@"lpEnabled"] boolValue]) return NO;
             BOOL whitelist = [sBXProviderRules[@"lpFilter"] integerValue] == 1;
@@ -438,7 +444,7 @@ static void BXLogDenied(BXOwner owner) {
     BOOL white = [sBXGlobalWhiteSet containsObject:bid];
     BOOL systemApp = [bid hasPrefix:@"com.apple."] ||
                      [[NSBundle mainBundle].bundlePath hasPrefix:@"/Applications/"];
-    BXLog([NSString stringWithFormat:@"BX420Fix v38 denied owner=%ld bid=%@ global=%d sys=%d black=%d white=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 denied owner=%ld bid=%@ global=%d sys=%d black=%d white=%d",
            (long)owner, bid, (systemApp || black) && !white, systemApp, black, white]);
 }
 
@@ -456,7 +462,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v38 leftPan enabled value missing");
+        BXLog(@"BX420Fix v40 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -476,7 +482,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v38 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -526,7 +532,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v38 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -599,7 +605,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v38 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v40 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -799,6 +805,12 @@ static BXOwner BXOwnerFromAssociations(id obj, UIGestureRecognizer *g) {
 static BXOwner BXOwnerForThirdParty(id target, UIGestureRecognizer *g) {
     BXOwner owner = BXTaggedOwner(g);
     if (owner != BXOwnerUnknown) return owner;
+    /* Sileo 修复库的 pan 靠单例 delegate 识别，没有 associated object 可查。 */
+    if ([g isKindOfClass:[UIPanGestureRecognizer class]] &&
+        [NSStringFromClass([g delegate].class) isEqualToString:@"BXSileoPackageBackDelegate"]) {
+        BXTagGesture(g, BXOwnerSileoFix);
+        return BXOwnerSileoFix;
+    }
     if (BXIsStockGesture(g)) return BXOwnerStock;
     UIViewController *top = BXTopController();
     UINavigationController *nav = BXNavigationForGesture(g);
@@ -970,7 +982,7 @@ static void BXPatchedOwnAction(id self, SEL _cmd, UIPanGestureRecognizer *g) {
         static NSInteger lastState = -1;
         if ((NSInteger)g.state != lastState) {
             lastState = (NSInteger)g.state;
-            BXLog([NSString stringWithFormat:@"BX420Fix v38 exempt pan state=%ld orig=%d",
+            BXLog([NSString stringWithFormat:@"BX420Fix v40 exempt pan state=%ld orig=%d",
                    (long)g.state, sBXOriginalBXAction != NULL]);
         }
     }
@@ -1012,13 +1024,13 @@ static void BXPatchedSendEvent(UIWindow *win, SEL _cmd, UIEvent *event) {
                         if (nav.viewControllers.count > 1) {
                             sBXTrackFired = YES;
                             BXLog([NSString stringWithFormat:
-                                @"BX420Fix v38 tracker pop bid=%@ dx=%.0f dy=%.0f level=%lu",
+                                @"BX420Fix v40 tracker pop bid=%@ dx=%.0f dy=%.0f level=%lu",
                                 [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                                 dx, dy, (unsigned long)nav.viewControllers.count]);
                             [nav popViewControllerAnimated:YES];
                         } else {
                             BXLog([NSString stringWithFormat:
-                                @"BX420Fix v38 tracker skip bid=%@ dx=%.0f nav=%d count=%lu",
+                                @"BX420Fix v40 tracker skip bid=%@ dx=%.0f nav=%d count=%lu",
                                 [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                                 dx, nav != nil, (unsigned long)nav.viewControllers.count]);
                         }
@@ -1060,11 +1072,13 @@ static NSString *BXPanActionName(UIGestureRecognizer *g) {
     return @"";
 }
 
-/* 返回识别器归属：1=全局 2=pancake 3=左滑 0=其它 */
+/* 返回识别器归属：1=全局 2=pancake 3=左滑 4=Sileo逐页修复 0=其它 */
 static NSInteger BXPanOwnerKind(UIGestureRecognizer *g) {
     id delegate = g.delegate;
     if (delegate && [NSStringFromClass([delegate class]) isEqualToString:@"BXEdgePanV3Delegate"])
         return 1;
+    if (delegate && [NSStringFromClass([delegate class]) isEqualToString:@"BXSileoPackageBackDelegate"])
+        return 4;
     NSString *action = [BXPanActionName(g) lowercaseString];
     if ([action containsString:@"pancake"]) return 2;
     if ([action containsString:@"screen"] || [action containsString:@"leftpan"]) return 3;
@@ -1082,7 +1096,10 @@ static void BXApplyMasterSwitch(void) {
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
         for (UIGestureRecognizer *g in w.gestureRecognizers) {
             NSInteger kind = BXPanOwnerKind(g);
-            BOOL on = kind == 1 ? globalOn : (kind == 2 ? pancakeOn : (kind == 3 ? leftOn : g.enabled));
+            BOOL on = g.enabled;
+            if (kind == 1 || kind == 4) on = globalOn;
+            else if (kind == 2) on = pancakeOn;
+            else if (kind == 3) on = leftOn;
             if (kind && g.enabled != on) g.enabled = on;
         }
     }
@@ -1095,7 +1112,7 @@ static void BXPatchedAddGesture(id self, SEL _cmd, UIGestureRecognizer *g) {
     NSInteger kind = BXPanOwnerKind(g);
     if (!kind) return;
     BOOL on = YES;
-    if (kind == 1) on = sBXProviderRules ? [sBXProviderRules[@"globalEnabled"] boolValue] : YES;
+    if (kind == 1 || kind == 4) on = sBXProviderRules ? [sBXProviderRules[@"globalEnabled"] boolValue] : YES;
     else if (kind == 2) on = sBXProviderRules ? [sBXProviderRules[@"pcEnabled"] boolValue] : YES;
     else on = sBXProviderRules ? [sBXProviderRules[@"lpEnabled"] boolValue] : YES;
     if (!on) g.enabled = NO;
@@ -1117,7 +1134,7 @@ static void BXHookOwnDelegate(void) {
     if (!cls) {
         if (!sBXLoggedHookStatus) {
             sBXLoggedHookStatus = YES;
-            BXLog([NSString stringWithFormat:@"BX420Fix v38 hook miss class bid=%@",
+            BXLog([NSString stringWithFormat:@"BX420Fix v40 hook miss class bid=%@",
                    [NSBundle mainBundle].bundleIdentifier ?: @""]);
         }
         return;
@@ -1127,7 +1144,7 @@ static void BXHookOwnDelegate(void) {
     if (!begin || !action) {
         if (!sBXLoggedHookStatus) {
             sBXLoggedHookStatus = YES;
-            BXLog([NSString stringWithFormat:@"BX420Fix v38 hook miss method bid=%@ begin=%d action=%d",
+            BXLog([NSString stringWithFormat:@"BX420Fix v40 hook miss method bid=%@ begin=%d action=%d",
                    [NSBundle mainBundle].bundleIdentifier ?: @"", begin != NULL, action != NULL]);
         }
         return;
@@ -1138,8 +1155,49 @@ static void BXHookOwnDelegate(void) {
     method_setImplementation(action, (IMP)BXPatchedOwnAction);
     sBXDelegateHooked = YES;
     sBXLoggedHookStatus = YES;
-    BXLog([NSString stringWithFormat:@"BX420Fix v38 own delegate hooked bid=%@",
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 own delegate hooked bid=%@",
            [NSBundle mainBundle].bundleIdentifier ?: @""]);
+}
+
+/* Sileo 逐页修复库（BXSileoPackageBackFix.dylib）不读任何偏好、也不监听设置变更通知，
+ * 只靠 UIWindow.sendEvent: 自装 pan 触发淡出返回。这里补上总开关与黑名单门控；
+ * 对 Sileo 本体仍保持豁免，避免逐页返回一起失效。 */
+static IMP sBXOriginalSileoShouldBegin;
+static BOOL sBXSileoDelegateHooked;
+
+static BOOL BXPatchedSileoShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g) {
+    BOOL allowed = g ? BXOwnerAllowed(BXOwnerSileoFix) : YES;
+    if (!allowed) {
+        BXLogDenied(BXOwnerSileoFix);
+        return NO;
+    }
+    return sBXOriginalSileoShouldBegin ?
+        ((BOOL (*)(id, SEL, id))sBXOriginalSileoShouldBegin)(self, _cmd, g) : YES;
+}
+
+static void BXHookSileoFixDelegate(void) {
+    if (sBXSileoDelegateHooked) return;
+    Class cls = objc_getClass("BXSileoPackageBackDelegate");
+    if (!cls) return;
+    SEL sel = @selector(gestureRecognizerShouldBegin:);
+    BOOL own = NO;
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    for (unsigned int i = 0; i < count; i++)
+        if (method_getName(list[i]) == sel) { own = YES; break; }
+    free(list);
+    Method begin = class_getInstanceMethod(cls, sel);
+    if (!begin) return;
+    /* 继承来的实现不能直接改，否则会影响父类全部子类；复制一份到本类再替换。 */
+    if (!own) {
+        if (!class_addMethod(cls, sel, method_getImplementation(begin),
+                             method_getTypeEncoding(begin))) return;
+        begin = class_getInstanceMethod(cls, sel);
+    }
+    sBXOriginalSileoShouldBegin = method_setImplementation(begin, (IMP)BXPatchedSileoShouldBegin);
+    sBXSileoDelegateHooked = YES;
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 sileo delegate hooked bid=%@ own=%d",
+           [NSBundle mainBundle].bundleIdentifier ?: @"", own]);
 }
 
 /* 兜底：原模块可能晚于三次重试才创建 delegate 类，setDelegate: 时再尝试挂接。 */
@@ -1153,6 +1211,7 @@ static void BXHookGestureDelegateSetter(void) {
     IMP replacement = imp_implementationWithBlock(^void(UIGestureRecognizer *me, id delegate) {
         if (original) ((void (*)(id, SEL, id))original)(me, @selector(setDelegate:), delegate);
         BXHookOwnDelegate();
+                BXHookSileoFixDelegate();
     });
     method_setImplementation(method, replacement);
 }
@@ -1244,7 +1303,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v38 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v40 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -1262,7 +1321,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v38 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -1300,7 +1359,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v38 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v40 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1397,7 +1456,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v38 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v40 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -1428,7 +1487,7 @@ __attribute__((constructor)) static void BXInit(void) {
         NSString *lowerBid = [bid lowercaseString] ?: @"";
         sBXSpringBoardLike = [lowerBid isEqualToString:@"com.apple.springboard"] ||
                              [lowerBid isEqualToString:@"com.apple.preferences"];
-        BXLog([NSString stringWithFormat:@"BX420Fix v38 enter bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v40 enter bid=%@", bid]);
         BXRegisterDistributedLists();
         BXSchedulePreferenceHeal(YES);
         BXScheduleGlobalBlocklistReload();
@@ -1442,6 +1501,7 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookProviderSetters();
                 BXHookHandleNavigationTransition();
                 BXHookOwnDelegate();
+                BXHookSileoFixDelegate();
                 BXApplyMasterSwitch();
             }];
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
@@ -1451,6 +1511,7 @@ __attribute__((constructor)) static void BXInit(void) {
                     BXHookProviderSetters();
                     BXHookHandleNavigationTransition();
                     BXHookOwnDelegate();
+                    BXHookSileoFixDelegate();
                     BXApplyMasterSwitch();
                 });
             }];
@@ -1475,8 +1536,9 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookProviderSetters();
                 BXHookHandleNavigationTransition();
                 BXHookOwnDelegate();
+                BXHookSileoFixDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v38 loaded bid=%@ sb=%d", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v40 loaded bid=%@ sb=%d", bid, sBXSpringBoardLike]);
     }
 }
