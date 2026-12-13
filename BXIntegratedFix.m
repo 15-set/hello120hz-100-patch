@@ -141,6 +141,13 @@ static BOOL BXReadBool(NSString *domain, NSString *key, BOOL fallback) {
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
 }
 
+/* v51: 左滑开关的实时权威值，直接读整合域，绝不读 sBXProviderRules 缓存。
+ * 对齐 pancake 的“每次判定读实时偏好”。 */
+static BOOL BXLeftPanEnabledLive(void) {
+    return BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
+                      BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
+}
+
 /* v51: leftPan.dylib 装载时读一次 enabled 就缓存、二进制无任何通知监听。
  * hook NSUserDefaults，让 leftPan suite 读 enabled 时返回整合域实时值。 */
 static char kBXLeftPanDefaultsKey;
@@ -196,12 +203,6 @@ static void BXHookLeftPanPrefs(void) {
     method_setImplementation(objectForKey, (IMP)BXPatchedObjectForKey);
     method_setImplementation(dictRep, (IMP)BXPatchedDictionaryRep);
     installed = YES;
-}
-/* v51: 左滑开关的实时权威值，直接读整合域，绝不读 sBXProviderRules 缓存。
- * 对齐 pancake 的“每次判定读实时偏好”。 */
-static BOOL BXLeftPanEnabledLive(void) {
-    return BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
-                      BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
 }
 
 static NSInteger BXReadInteger(NSString *domain, NSString *key, NSInteger fallback) {
