@@ -68,7 +68,6 @@ static BOOL sBXSpringBoardLike;
 static BOOL sBXDistListsRegistered;
 static BOOL sBXLoggedHookStatus;
 static void BXApplyMasterSwitch(void);
-static NSString *BXPanActionName(UIGestureRecognizer *g);
 
 /* 只保留日志尾部：旧实现超过阈值直接清空，会把 loaded/ready 全冲掉。 */
 static void BXTrimLog(NSString *path, NSFileManager *fm) {
@@ -140,6 +139,69 @@ static id BXReadValue(NSString *domain, NSString *key) {
 static BOOL BXReadBool(NSString *domain, NSString *key, BOOL fallback) {
     id value = BXReadValue(domain, key);
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
+}
+
+/* v49: 对齐 pancake 的实时偏好读取。leftPan.dylib 是闭源二进制，
+ * 用 initWithSuiteName 装载时读一次 enabled 就缓存，且不监听任何
+ * ReloadPrefs 通知——这是左滑开关必须删后台才生效的唯一原因。
+ * 这里把 leftPan suite 实例对 enabled 的读取重定向到整合开关域的
+ * 实时值，等价于 pancake 的 HBPreferences 每次读实时偏好。
+ * 不改任何手势逻辑、不碰系统原生返回、不引入豁免 App 判定。 */
+static char kBXLeftPanDefaultsKey;
+static IMP sBXOrigInitSuite;
+static IMP sBXOrigObjectForKey;
+static IMP sBXOrigDictionaryRep;
+
+static BOOL BXIsLeftPanDefaults(id ud) {
+    return ud && objc_getAssociatedObject(ud, &kBXLeftPanDefaultsKey) != nil;
+}
+
+static NSNumber *BXLeftPanLiveEnabled(void) {
+    BOOL on = BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
+                         BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
+    return @(on);
+}
+
+static id BXPatchedInitSuite(id self, SEL _cmd, NSString *suite) {
+    id ud = sBXOrigInitSuite ?
+        ((id (*)(id, SEL, id))sBXOrigInitSuite)(self, _cmd, suite) : nil;
+    if (ud && [suite isEqualToString:@"com.25mao.leftPanPrefs"])
+        objc_setAssociatedObject(ud, &kBXLeftPanDefaultsKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return ud;
+}
+
+static id BXPatchedObjectForKey(id self, SEL _cmd, NSString *key) {
+    if (BXIsLeftPanDefaults(self) && [key isEqualToString:@"enabled"])
+        return BXLeftPanLiveEnabled();
+    return sBXOrigObjectForKey ?
+        ((id (*)(id, SEL, id))sBXOrigObjectForKey)(self, _cmd, key) : nil;
+}
+
+static NSDictionary *BXPatchedDictionaryRep(id self, SEL _cmd) {
+    NSDictionary *orig = sBXOrigDictionaryRep ?
+        ((NSDictionary * (*)(id, SEL))sBXOrigDictionaryRep)(self, _cmd) : nil;
+    if (!BXIsLeftPanDefaults(self)) return orig;
+    NSMutableDictionary *m = orig ? [orig mutableCopy] : [NSMutableDictionary dictionary];
+    m[@"enabled"] = BXLeftPanLiveEnabled();
+    return m;
+}
+
+static void BXHookLeftPanPrefs(void) {
+    static BOOL installed;
+    if (installed) return;
+    Class cls = [NSUserDefaults class];
+    Method initSuite = class_getInstanceMethod(cls, sel_registerName("initWithSuiteName:"));
+    Method objectForKey = class_getInstanceMethod(cls, @selector(objectForKey:));
+    Method dictRep = class_getInstanceMethod(cls, @selector(dictionaryRepresentation));
+    if (!initSuite || !objectForKey || !dictRep) return;
+    sBXOrigInitSuite = method_getImplementation(initSuite);
+    sBXOrigObjectForKey = method_getImplementation(objectForKey);
+    sBXOrigDictionaryRep = method_getImplementation(dictRep);
+    method_setImplementation(initSuite, (IMP)BXPatchedInitSuite);
+    method_setImplementation(objectForKey, (IMP)BXPatchedObjectForKey);
+    method_setImplementation(dictRep, (IMP)BXPatchedDictionaryRep);
+    installed = YES;
 }
 
 static NSInteger BXReadInteger(NSString *domain, NSString *key, NSInteger fallback) {
@@ -255,7 +317,7 @@ static void BXApplyGlobalLists(NSSet *black, NSSet *white, NSInteger source) {
         NSString *whiteText = [[[white allObjects] sortedArrayUsingSelector:@selector(compare:)]
                                componentsJoinedByString:@","];
         BXLog([NSString stringWithFormat:
-            @"BX420Fix v46 ready bid=%@ blocked=%d sys=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld blackIds=%@ whiteIds=%@ all=%@",
+            @"BX420Fix v42 ready bid=%@ blocked=%d sys=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld blackIds=%@ whiteIds=%@ all=%@",
             bid, (systemApp || blackHit) && !whiteHit, systemApp, blackHit, whiteHit,
             (unsigned long)black.count, (unsigned long)white.count, (long)source,
             blackText, whiteText, BXProbeAllKeys(@"com.colorblack.bottomx")]);
@@ -292,7 +354,7 @@ static void BXDistributedListsChanged(CFNotificationCenterRef center, void *obse
         if (black.count != lastBlack || white.count != lastWhite) {
             lastBlack = black.count;
             lastWhite = white.count;
-            BXLog([NSString stringWithFormat:@"BX420Fix v46 lists recv bid=%@ black=%lu white=%lu",
+            BXLog([NSString stringWithFormat:@"BX420Fix v42 lists recv bid=%@ black=%lu white=%lu",
                    [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                    (unsigned long)black.count, (unsigned long)white.count]);
         }
@@ -447,7 +509,7 @@ static void BXLogDenied(BXOwner owner) {
     BOOL white = [sBXGlobalWhiteSet containsObject:bid];
     BOOL systemApp = [bid hasPrefix:@"com.apple."] ||
                      [[NSBundle mainBundle].bundlePath hasPrefix:@"/Applications/"];
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 denied owner=%ld bid=%@ global=%d sys=%d black=%d white=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 denied owner=%ld bid=%@ global=%d sys=%d black=%d white=%d",
            (long)owner, bid, (systemApp || black) && !white, systemApp, black, white]);
 }
 
@@ -463,12 +525,9 @@ static void BXNotifyPanCakeReload(void) {
 
 static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
-    id value = BXReadValue(domain, @"enabled");
-    if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v46 leftPan enabled value missing");
-        return;
-    }
-    NSNumber *enabled = @([value boolValue]);
+    /* v49: 权威值取整合开关域；不能从 leftPanPrefs 自己读（那等于没同步）。 */
+    NSNumber *enabled = @(BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
+                                     BXReadBool(domain, @"enabled", YES)));
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
@@ -485,7 +544,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -535,27 +594,21 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
 
 static NSUInteger BXHealPreferences(void) {
-    /* 开关的权威值在整合面板域里。这里若用常量 @YES 兜底，重建 leftPanPrefs/pancake
-     * 的 plist 时会把用户已经关掉的开关又“治”成开启（重新登录后手势复活就是这个）。 */
-    BOOL lpOn = BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
-                           BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
-    BOOL pcOn = BXReadBool(@"com.colorblack.bottomx", @"PanCakeEnabled",
-                           BXReadBool(@"com.anthopak.pancake", @"enabled", YES));
     NSUInteger changed = 0;
     if (BXHealDomain(@"com.anthopak.pancake", @{
-        @"enabled": @(pcOn),
+        @"enabled": @YES,
         @"backGestureOnWholePageEnabled": @YES,
         @"restorePreviousVCEnabled": @YES,
         @"blacklistedApps": @[],
     }, NO)) changed |= 1;
     if (BXHealDomain(@"com.25mao.leftPanPrefs", @{
-        @"enabled": @(lpOn),
+        @"enabled": @YES,
         @"sensitivity": @20,
         @"filterMode": @0,
         @"selectedApplications": @[],
@@ -598,8 +651,6 @@ static void BXSchedulePreferenceHeal(BOOL force) {
         sBXHealQueue = dispatch_queue_create("com.king.globalback.preferences.heal", DISPATCH_QUEUE_SERIAL);
     dispatch_async(sBXHealQueue, ^{
         if (!force && !BXAnyPreferenceFileMissing()) return;
-        /* 先把面板开关同步进各子域，再补缺失键，避免用默认值覆盖用户设置。 */
-        BXSyncProviderSwitches();
         NSUInteger restored = BXHealPreferences();
         if (restored) dispatch_async(dispatch_get_main_queue(), ^{ BXNotifyHealed(restored); });
     });
@@ -616,7 +667,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v46 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v42 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -813,31 +864,6 @@ static BXOwner BXOwnerFromAssociations(id obj, UIGestureRecognizer *g) {
     return BXOwnerUnknown;
 }
 
-/* v48: 只靠关联对象精确确认是 leftPan 的识别器（screenEdge/screenDismiss），
- * 不猜 delegate/action，避免把系统原生导航返回误当成 leftPan。用于豁免 App
- * （Sileo/陌陌）里单独给“左滑手势返回”开关开一条门控通道。 */
-static BOOL BXLeftPanByAssociation(UIGestureRecognizer *g) {
-    if (!g || ![g isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
-    /* 已被协调层明确标记成 LeftPan 的直接认（Sileo 里 owner=5 的手势多来自
-     * delegate/右边缘推断，没有 screenEdge 关联键）。 */
-    if (BXTaggedOwner(g) == BXOwnerLeftPan) return YES;
-    if (BXOwnerFromAssociations(nil, g) == BXOwnerLeftPan) return YES;
-    UIViewController *top = BXTopController();
-    UINavigationController *nav = BXNavigationForGesture(g);
-    NSMutableArray *objects = [NSMutableArray arrayWithCapacity:8];
-    for (id obj in @[g.view ?: [NSNull null], g.view.window ?: [NSNull null],
-                     top ?: [NSNull null], nav ?: [NSNull null]]) {
-        if (obj != [NSNull null]) [objects addObject:obj];
-    }
-    UIResponder *r = g.view;
-    NSInteger guard = 0;
-    while (r && guard++ < 12) { [objects addObject:r]; r = r.nextResponder; }
-    for (id obj in objects) {
-        if (BXOwnerFromAssociations(obj, g) == BXOwnerLeftPan) return YES;
-    }
-    return NO;
-}
-
 static BXOwner BXOwnerForThirdParty(id target, UIGestureRecognizer *g) {
     BXOwner owner = BXTaggedOwner(g);
     if (owner != BXOwnerUnknown) return owner;
@@ -867,87 +893,13 @@ static BXOwner BXOwnerForThirdParty(id target, UIGestureRecognizer *g) {
     }
     if ([g isKindOfClass:[UIScreenEdgePanGestureRecognizer class]] &&
         [(UIScreenEdgePanGestureRecognizer *)g edges] == UIRectEdgeRight) {
-        /* 右边缘 pan 有两种，方向都是从右往左：pancake 的 restorePreviousVC
-         * 和 leftPan 的“左滑手势返回”。二者开关不同域，一律算成 pancake
-         * 会让“左滑手势返回”按钮彻底失效，所以按 target-action 名称区分。 */
-        NSString *action = [BXPanActionName(g) lowercaseString];
-        NSString *delegateCls = NSStringFromClass([g delegate].class) ?: @"";
-        NSString *hint = [[action stringByAppendingString:delegateCls] lowercaseString];
-        if ([hint containsString:@"pancake"]) {
-            BXTagGesture(g, BXOwnerPanCakeRestore);
-            return BXOwnerPanCakeRestore;
-        }
-        if ([hint containsString:@"screen"] || [hint containsString:@"leftpan"] ||
-            [hint containsString:@"25mao"]) {
-            BXTagGesture(g, BXOwnerLeftPan);
-            return BXOwnerLeftPan;
-        }
-        static NSMutableSet *sBXAmbiguous;
-        NSString *shape = [NSString stringWithFormat:@"%@/%@ %@",
-                           NSStringFromClass([g class]), delegateCls, action];
-        if (!sBXAmbiguous) sBXAmbiguous = [NSMutableSet set];
-        if (![sBXAmbiguous containsObject:shape]) {
-            [sBXAmbiguous addObject:shape];
-            BXLog([NSString stringWithFormat:@"BX420Fix v46 rightEdge unresolved %@", shape]);
-        }
-        return BXOwnerUnknown;
+        BXTagGesture(g, BXOwnerPanCakeRestore);
+        return BXOwnerPanCakeRestore;
     }
     return BXOwnerUnknown;
 }
 
 #pragma mark - Runtime hooks
-
-/* 协调层写 enabled 时放行，避免被自己的 setEnabled: 拦截递归。 */
-static BOOL sBXSettingEnabled;
-
-static void BXForceEnabled(UIGestureRecognizer *g, BOOL on) {
-    sBXSettingEnabled = YES;
-    g.enabled = on;
-    sBXSettingEnabled = NO;
-}
-
-static IMP sBXOriginalSetEnabled;
-
-/* 子插件会在自己的时序里把 enabled 重新写回 YES，这里把“被我们判负的识别器”
- * 的重新启用直接吞掉，保证面板开关不会被悄悄覆盖。 */
-static void BXPatchedSetEnabled(UIGestureRecognizer *me, SEL cmd, BOOL on) {
-    /* v48: 豁免 App（Sileo/陌陌）整体仍放行协调层，但“左滑手势返回”开关
-     * 必须即时生效。这里仅对关联对象可精确确认的 leftPan 识别器开小灶：
-     * 关闭状态下拦截它被子插件重新写回 YES；其余手势/开关行为完全不变。 */
-    if (on && !sBXSettingEnabled && [me isKindOfClass:[UIPanGestureRecognizer class]]) {
-        BOOL exempt = BXAppExemptFromCoordinator();
-        if (exempt) {
-            if (BXLeftPanByAssociation(me) &&
-                !BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
-                            BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES))) {
-                static NSMutableSet *seen;
-                if (!seen) seen = [NSMutableSet set];
-                NSString *k = NSStringFromClass([me class]) ?: @"?";
-                if (![seen containsObject:k]) { [seen addObject:k]; BXLog(@"BX420Fix v48 exempt leftPan re-enable vetoed"); }
-                return;
-            }
-        } else if (!BXAppExemptFromCoordinator() &&
-                   [me isKindOfClass:[UIPanGestureRecognizer class]]) {
-            BXOwner owner = BXTaggedOwner(me);
-            if (!owner) owner = BXOwnerForThirdParty(nil, me);
-            if (owner && owner != BXOwnerStock && !BXOwnerAllowed(owner)) {
-                BXLogDenied(owner);
-                return;
-            }
-        }
-    }
-    ((void (*)(id, SEL, char))sBXOriginalSetEnabled)(me, cmd, on);
-}
-
-static void BXHookSetEnabled(void) {
-    static BOOL once;
-    if (once) return;
-    once = YES;
-    Method m = class_getInstanceMethod([UIGestureRecognizer class], @selector(setEnabled:));
-    if (!m) return;
-    sBXOriginalSetEnabled = method_getImplementation(m);
-    method_setImplementation(m, (IMP)BXPatchedSetEnabled);
-}
 
 static void BXHookProviderSetters(void) {
     static NSMutableSet *hooked;
@@ -975,7 +927,7 @@ static void BXHookProviderSetters(void) {
                 BXTagGesture(g, owner);
                 /* leftPan 在装载时一次性读取自己的 plist、之后不再热加载，
                  * 所以这里在每次被赋值识别器时直接按整合域强制 enabled。 */
-                if (g.enabled != BXOwnerAllowed(owner)) BXForceEnabled(g, BXOwnerAllowed(owner));
+                if (g.enabled != BXOwnerAllowed(owner)) g.enabled = BXOwnerAllowed(owner);
             });
             method_setImplementation(method, replacement);
             [hooked addObject:key];
@@ -1096,7 +1048,7 @@ static void BXPatchedOwnAction(id self, SEL _cmd, UIPanGestureRecognizer *g) {
         static NSInteger lastState = -1;
         if ((NSInteger)g.state != lastState) {
             lastState = (NSInteger)g.state;
-            BXLog([NSString stringWithFormat:@"BX420Fix v46 exempt pan state=%ld orig=%d",
+            BXLog([NSString stringWithFormat:@"BX420Fix v42 exempt pan state=%ld orig=%d",
                    (long)g.state, sBXOriginalBXAction != NULL]);
         }
     }
@@ -1138,13 +1090,13 @@ static void BXPatchedSendEvent(UIWindow *win, SEL _cmd, UIEvent *event) {
                         if (nav.viewControllers.count > 1) {
                             sBXTrackFired = YES;
                             BXLog([NSString stringWithFormat:
-                                @"BX420Fix v46 tracker pop bid=%@ dx=%.0f dy=%.0f level=%lu",
+                                @"BX420Fix v42 tracker pop bid=%@ dx=%.0f dy=%.0f level=%lu",
                                 [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                                 dx, dy, (unsigned long)nav.viewControllers.count]);
                             [nav popViewControllerAnimated:YES];
                         } else {
                             BXLog([NSString stringWithFormat:
-                                @"BX420Fix v46 tracker skip bid=%@ dx=%.0f nav=%d count=%lu",
+                                @"BX420Fix v42 tracker skip bid=%@ dx=%.0f nav=%d count=%lu",
                                 [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                                 dx, nav != nil, (unsigned long)nav.viewControllers.count]);
                         }
@@ -1212,56 +1164,19 @@ static BOOL BXOwnerEnabledValue(BXOwner owner, BOOL globalOn, BOOL pancakeOn, BO
 }
 
 static void BXGateViewTree(UIView *v, BOOL globalOn, BOOL pancakeOn, BOOL leftOn,
-                           NSInteger depth, NSInteger *budget, NSMutableArray *shapes,
-                           NSInteger *forced) {
+                           NSInteger depth, NSInteger *budget) {
     if (!v || depth > 6 || *budget <= 0) return;
     for (UIGestureRecognizer *g in v.gestureRecognizers) {
         *budget -= 1;
-        if (![g isKindOfClass:[UIPanGestureRecognizer class]]) continue;
         BXOwner owner = BXTaggedOwner(g);
-        if (!owner || owner == BXOwnerStock) {
-            /* 未标记的识别器先按 target-action 名称兜底，再走归属推断
-             * （关联对象键、delegate 类名、右边缘手势区分），命中就补标记。 */
-            NSInteger kind = BXPanOwnerKind(g);
-            owner = kind == 1 ? BXOwnerBXGlobal : kind == 2 ? BXOwnerPanCakeGlobal :
-                    kind == 3 ? BXOwnerLeftPan : kind == 4 ? BXOwnerSileoFix : BXOwnerUnknown;
-            if (!owner) owner = BXOwnerForThirdParty(nil, g);
-            if (!owner || owner == BXOwnerStock || owner == BXOwnerUnknown) {
-                if (shapes && shapes.count < 16)
-                    [shapes addObject:[NSString stringWithFormat:@"sub %@/%@ a=%@ e=%d",
-                                       NSStringFromClass([g class]),
-                                       NSStringFromClass([g.delegate class]),
-                                       BXPanActionName(g), g.enabled]];
-                continue;
-            }
-            BXTagGesture(g, owner);
-        }
+        if (!owner || owner == BXOwnerStock) continue;
         BOOL on = BXOwnerEnabledValue(owner, globalOn, pancakeOn, leftOn);
-        if (g.enabled != on) { BXForceEnabled(g, on); if (forced) *forced += 1; }
+        if (g.enabled != on) g.enabled = on;
     }
     for (UIView *sub in v.subviews) {
         *budget -= 1;
         if (*budget <= 0) return;
-        BXGateViewTree(sub, globalOn, pancakeOn, leftOn, depth + 1, budget, shapes, forced);
-    }
-}
-
-/* 已标记但暂时不在窗口树上的识别器（例如挂在已离屏的 VC 上）也要一并纠正。 */
-static void BXGateAllPans(NSInteger *found, NSInteger *forced, NSMutableArray *shapes,
-                          BOOL globalOn, BOOL pancakeOn, BOOL leftOn) {
-    if (!sBXGestures) return;
-    for (UIGestureRecognizer *g in [sBXGestures allObjects]) {
-        if (![g isKindOfClass:[UIPanGestureRecognizer class]]) continue;
-        BXOwner owner = BXTaggedOwner(g);
-        if (!owner || owner == BXOwnerStock) continue;
-        BOOL on = BXOwnerEnabledValue(owner, globalOn, pancakeOn, leftOn);
-        if (owner == BXOwnerLeftPan && shapes.count < 16) {
-            NSString *shape = [NSString stringWithFormat:@"reg:%@/%@",
-                               NSStringFromClass([g class]), NSStringFromClass([g.delegate class])];
-            if (![shapes containsObject:shape]) [shapes addObject:shape];
-        }
-        *found += 1;
-        if (g.enabled != on) { BXForceEnabled(g, on); *forced += 1; }
+        BXGateViewTree(sub, globalOn, pancakeOn, leftOn, depth + 1, budget);
     }
 }
 
@@ -1273,36 +1188,18 @@ static void BXApplyMasterSwitch(void) {
                                       : BXReadBool(@"com.colorblack.bottomx", @"PanCakeEnabled", YES);
     BOOL leftOn = sBXProviderRules ? [sBXProviderRules[@"lpEnabled"] boolValue]
                                    : BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled", YES);
-    NSInteger found = 0, forced = 0;
-    NSMutableArray *shapes = [NSMutableArray arrayWithCapacity:4];
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
         NSInteger budget = 3000;
         for (UIGestureRecognizer *g in w.gestureRecognizers) {
             NSInteger kind = BXPanOwnerKind(g);
-            if ([g isKindOfClass:[UIPanGestureRecognizer class]] && shapes.count < 6)
-                [shapes addObject:[NSString stringWithFormat:@"win %@/%@ a=%@ e=%d t=%ld",
-                                   NSStringFromClass([g class]),
-                                   NSStringFromClass([g.delegate class]),
-                                   BXPanActionName(g), g.enabled, (long)BXTaggedOwner(g)]];
             BOOL on = g.enabled;
             if (kind == 1 || kind == 4) on = globalOn;
             else if (kind == 2) on = pancakeOn;
             else if (kind == 3) on = leftOn;
-            if (kind) found += 1;
-            if (kind && g.enabled != on) { BXForceEnabled(g, on); forced += 1; }
+            if (kind && g.enabled != on) g.enabled = on;
         }
         /* leftPan 的识别器挂在普通子视图上，窗口层扫不到，需要下钻。 */
-        BXGateViewTree(w, globalOn, pancakeOn, leftOn, 0, &budget, shapes, &forced);
-    }
-    BXGateAllPans(&found, &forced, shapes, globalOn, pancakeOn, leftOn);
-    static NSString *lastSig;
-    NSString *sig = [NSString stringWithFormat:@"%d%d%d", globalOn, pancakeOn, leftOn];
-    if (![sig isEqualToString:lastSig ?: @""]) {
-        lastSig = sig;
-        BXLog([NSString stringWithFormat:
-              @"BX420Fix v46 apply g=%d pc=%d lp=%d found=%ld forced=%ld pans=%@",
-              globalOn, pancakeOn, leftOn, (long)found, (long)forced,
-              [shapes componentsJoinedByString:@","]]);
+        BXGateViewTree(w, globalOn, pancakeOn, leftOn, 0, &budget);
     }
 }
 
@@ -1316,11 +1213,7 @@ static void BXPatchedAddGesture(id self, SEL _cmd, UIGestureRecognizer *g) {
     if (kind == 1 || kind == 4) on = sBXProviderRules ? [sBXProviderRules[@"globalEnabled"] boolValue] : YES;
     else if (kind == 2) on = sBXProviderRules ? [sBXProviderRules[@"pcEnabled"] boolValue] : YES;
     else on = sBXProviderRules ? [sBXProviderRules[@"lpEnabled"] boolValue] : YES;
-    if (!on) BXForceEnabled(g, NO);
-    /* kind=1 既可能是全局返回本体，也可能是 BXEdge 旧版，交给精确归属逻辑。 */
-    if (kind != 1 && !BXTaggedOwner(g))
-        BXTagGesture(g, kind == 2 ? BXOwnerPanCakeGlobal :
-                     kind == 3 ? BXOwnerLeftPan : BXOwnerSileoFix);
+    if (!on) g.enabled = NO;
 }
 
 static void BXHookAddGesture(void) {
@@ -1339,7 +1232,7 @@ static void BXHookOwnDelegate(void) {
     if (!cls) {
         if (!sBXLoggedHookStatus) {
             sBXLoggedHookStatus = YES;
-            BXLog([NSString stringWithFormat:@"BX420Fix v46 hook miss class bid=%@",
+            BXLog([NSString stringWithFormat:@"BX420Fix v42 hook miss class bid=%@",
                    [NSBundle mainBundle].bundleIdentifier ?: @""]);
         }
         return;
@@ -1349,7 +1242,7 @@ static void BXHookOwnDelegate(void) {
     if (!begin || !action) {
         if (!sBXLoggedHookStatus) {
             sBXLoggedHookStatus = YES;
-            BXLog([NSString stringWithFormat:@"BX420Fix v46 hook miss method bid=%@ begin=%d action=%d",
+            BXLog([NSString stringWithFormat:@"BX420Fix v42 hook miss method bid=%@ begin=%d action=%d",
                    [NSBundle mainBundle].bundleIdentifier ?: @"", begin != NULL, action != NULL]);
         }
         return;
@@ -1360,7 +1253,7 @@ static void BXHookOwnDelegate(void) {
     method_setImplementation(action, (IMP)BXPatchedOwnAction);
     sBXDelegateHooked = YES;
     sBXLoggedHookStatus = YES;
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 own delegate hooked bid=%@",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 own delegate hooked bid=%@",
            [NSBundle mainBundle].bundleIdentifier ?: @""]);
 }
 
@@ -1401,7 +1294,7 @@ static void BXHookSileoFixDelegate(void) {
     }
     sBXOriginalSileoShouldBegin = method_setImplementation(begin, (IMP)BXPatchedSileoShouldBegin);
     sBXSileoDelegateHooked = YES;
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 sileo delegate hooked bid=%@ own=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 sileo delegate hooked bid=%@ own=%d",
            [NSBundle mainBundle].bundleIdentifier ?: @"", own]);
 }
 
@@ -1412,7 +1305,7 @@ static void BXGateTaggedGesture(UIGestureRecognizer *g) {
         owner != BXOwnerPanCakeRestore && owner != BXOwnerSileoFix) return;
     if (BXAppExemptFromCoordinator()) return;
     BOOL allowed = BXOwnerAllowed(owner);
-    if (g.enabled != allowed) BXForceEnabled(g, allowed);
+    if (g.enabled != allowed) g.enabled = allowed;
 }
 
 /* 只用于定位 leftPan 的 delegate 类名：一次性打印实现了
@@ -1430,7 +1323,7 @@ static void BXLogProviderDelegateClass(UIGestureRecognizer *g, id delegate) {
     NSString *name = NSStringFromClass([delegate class]);
     if ([seen containsObject:name]) return;
     [seen addObject:name];
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 delegate pan=%@ owner=%ld",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 delegate pan=%@ owner=%ld",
            name, (long)owner]);
 }
 
@@ -1539,7 +1432,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v46 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v42 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -1557,7 +1450,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -1595,7 +1488,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v46 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v42 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1692,36 +1585,10 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v46 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v42 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
-
-/* v48: 豁免 App（Sileo/陌陌）里协调层整体放行，leftPan 手势不经过 BXApplyMasterSwitch。
- * 这里遍历 window 视图树，只把“关联对象精确确认为 leftPan”的识别器按左滑开关
- * 立即置为 enabled 目标值，不动 pancake / 全局 / 系统原生任何手势。 */
-static void BXGateLeftPanInExemptApp(void) {
-    if (!BXAppExemptFromCoordinator()) return;
-    BOOL leftOn = BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
-                             BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
-    NSInteger forced = 0;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
-        NSInteger budget = 4000;
-        while (stack.count && budget-- > 0) {
-            UIView *v = [stack lastObject];
-            [stack removeLastObject];
-            for (UIGestureRecognizer *g in v.gestureRecognizers) {
-                if (![g isKindOfClass:[UIPanGestureRecognizer class]]) continue;
-                if (!BXLeftPanByAssociation(g)) continue;
-                if (g.enabled != leftOn) { BXForceEnabled(g, leftOn); forced++; }
-            }
-            for (UIView *sub in v.subviews) [stack addObject:sub];
-        }
-    }
-    BXLog([NSString stringWithFormat:@"BX420Fix v48 exempt leftPan gate lp=%d forced=%ld",
-           leftOn, (long)forced]);
-}
 
 static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
                               CFStringRef name, const void *object, CFDictionaryRef userInfo) {
@@ -1733,7 +1600,6 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
         BXScheduleGlobalBlocklistReload();
         if (preferencesProcess && pancake) BXNotifyPanCakeReload();
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
-        BXGateLeftPanInExemptApp();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
         [sBXDisabledByUs removeAllObjects];
@@ -1741,7 +1607,7 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
          * 保证用户在设置里拨完开关、App 还没回前台也能立刻生效。 */
         for (int i = 1; i <= 2; i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.4 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ BXApplyMasterSwitch(); BXGateLeftPanInExemptApp(); });
+                           dispatch_get_main_queue(), ^{ BXApplyMasterSwitch(); });
         }
     });
 }
@@ -1751,16 +1617,16 @@ __attribute__((constructor)) static void BXInit(void) {
         NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
         if ([[NSBundle mainBundle].bundlePath hasSuffix:@".appex"] ||
             [bid containsString:@"MessagesNotificationViewService"]) return;
+        BXHookLeftPanPrefs();
         if (!sBXGestures) sBXGestures = [NSHashTable weakObjectsHashTable];
         if (!sBXDisabledByUs) sBXDisabledByUs = [NSHashTable weakObjectsHashTable];
         NSString *lowerBid = [bid lowercaseString] ?: @"";
         sBXSpringBoardLike = [lowerBid isEqualToString:@"com.apple.springboard"] ||
                              [lowerBid isEqualToString:@"com.apple.preferences"];
-        BXLog([NSString stringWithFormat:@"BX420Fix v46 enter bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v42 enter bid=%@", bid]);
         BXRegisterDistributedLists();
         BXSchedulePreferenceHeal(YES);
         BXScheduleGlobalBlocklistReload();
-        BXHookSetEnabled();
         BXHookGestureDelegateSetter();
         BXHookSendEvent();
         BXHookAddGesture();
@@ -1773,7 +1639,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
                 BXHookSileoFixDelegate();
                 BXApplyMasterSwitch();
-                BXGateLeftPanInExemptApp();
             }];
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
@@ -1784,7 +1649,6 @@ __attribute__((constructor)) static void BXInit(void) {
                     BXHookOwnDelegate();
                     BXHookSileoFixDelegate();
                     BXApplyMasterSwitch();
-                    BXGateLeftPanInExemptApp();
                 });
             }];
         CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
@@ -1811,6 +1675,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookSileoFixDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v46 loaded bid=%@ sb=%d", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v49 loaded bid=%@ sb=%d lpPrefsLive=1", bid, sBXSpringBoardLike]);
     }
 }
