@@ -839,7 +839,7 @@ static BXOwner BXOwnerForThirdParty(id target, UIGestureRecognizer *g) {
          * 会让“左滑手势返回”按钮彻底失效，所以按 target-action 名称区分。 */
         NSString *action = [BXPanActionName(g) lowercaseString];
         NSString *delegateCls = NSStringFromClass([g delegate].class) ?: @"";
-        NSString *hint = [action + delegateCls lowercaseString];
+        NSString *hint = [[action stringByAppendingString:delegateCls] lowercaseString];
         if ([hint containsString:@"pancake"]) {
             BXTagGesture(g, BXOwnerPanCakeRestore);
             return BXOwnerPanCakeRestore;
