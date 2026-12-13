@@ -40,7 +40,6 @@ static IMP sBXOriginalFileHandleForWriting;
 static BOOL sBXLogSuppressionHooked;
 static dispatch_queue_t sBXHealQueue;
 static NSDictionary *sBXProviderRules;
-static NSDictionary *sBXProviderRules;
 
 static void BXLog(NSString *message) {
     @try {
