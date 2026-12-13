@@ -198,25 +198,33 @@ static NSSet *BXIDSetFromValue(id raw) {
     return ids;
 }
 
-/* 诊断：把候选域/键里实际存了什么全部列出来，定位面板写入位置。 */
-static NSString *BXProbeLists(void) {
+/* 诊断：把指定域的所有键值整体列出，定位系统 App 勾选存储位置。 */
+static NSString *BXProbeAllKeys(NSString *domain) {
+    CFStringRef app = (__bridge CFStringRef)domain;
+    CFArrayRef keyList = CFPreferencesCopyKeyList(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!keyList) return @"none";
     NSMutableArray *parts = [NSMutableArray array];
-    NSArray *domains = @[@"com.colorblack.bottomx", @"com.king.globalback"];
-    NSArray *keys = @[@"UserBlocklist", @"UserWhitelist", @"GlobalBlockedApps",
-                      @"BlockedApps", @"blockedApps", @"Blacklist", @"Whitelist",
-                      @"blacklistedApps", @"selectedApplications"];
-    for (NSString *domain in domains) {
-        for (NSString *key in keys) {
-            NSSet *ids = BXReadIDSet(domain, key);
-            if (!ids.count) continue;
-            NSString *text = [[[ids allObjects] sortedArrayUsingSelector:@selector(compare:)]
-                              componentsJoinedByString:@","];
-            if (text.length > 160) text = [[text substringToIndex:160] stringByAppendingString:@"..."];
-            [parts addObject:[NSString stringWithFormat:@"%@/%@=%lu:%@",
-                              domain, key, (unsigned long)ids.count, text]];
+    for (id key in (__bridge NSArray *)keyList) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        id value = BXReadValue(domain, key);
+        if (!value) continue;
+        NSString *text;
+        if ([value isKindOfClass:[NSArray class]] || [value isKindOfClass:[NSSet class]]) {
+            NSArray *items = [value isKindOfClass:[NSSet class]] ? [value allObjects] : (NSArray *)value;
+            NSMutableArray *strs = [NSMutableArray array];
+            for (id item in items) [strs addObject:[item description]];
+            text = [NSString stringWithFormat:@"[%lu]%@", (unsigned long)items.count,
+                    [strs componentsJoinedByString:@","]];
+        } else {
+            text = [value description];
         }
+        if (text.length > 120) text = [[text substringToIndex:120] stringByAppendingString:@"..."];
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", key, text]];
     }
-    return parts.count ? [parts componentsJoinedByString:@" | "] : @"none";
+    CFRelease(keyList);
+    NSString *result = parts.count ? [parts componentsJoinedByString:@" ; "] : @"empty";
+    if (result.length > 1200) result = [[result substringToIndex:1200] stringByAppendingString:@"..."];
+    return result;
 }
 
 static void BXApplyGlobalLists(NSSet *black, NSSet *white, NSInteger source) {
@@ -238,10 +246,10 @@ static void BXApplyGlobalLists(NSSet *black, NSSet *white, NSInteger source) {
         NSString *whiteText = [[[white allObjects] sortedArrayUsingSelector:@selector(compare:)]
                                componentsJoinedByString:@","];
         BXLog([NSString stringWithFormat:
-            @"BX420Fix v21 ready bid=%@ blocked=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld blackIds=%@ whiteIds=%@ probe=%@",
+            @"BX420Fix v22 ready bid=%@ blocked=%d black=%d white=%d ids=%lu whiteIDs=%lu src=%ld blackIds=%@ whiteIds=%@ all=%@",
             bid, blackHit && !whiteHit, blackHit, whiteHit,
             (unsigned long)black.count, (unsigned long)white.count, (long)source,
-            blackText, whiteText, BXProbeLists()]);
+            blackText, whiteText, BXProbeAllKeys(@"com.colorblack.bottomx")]);
     }
 }
 
@@ -255,7 +263,7 @@ static void BXBroadcastGlobalLists(void) {
     CFNotificationCenterPostNotification(center, CFSTR("com.colorblack.bottomx.bl.set"), NULL,
                                          (__bridge CFDictionaryRef)payload, true);
     BXApplyGlobalLists(black, white, 1);
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 broadcast bid=%@ black=%lu white=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 broadcast bid=%@ black=%lu white=%lu",
            [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
            (unsigned long)black.count, (unsigned long)white.count]);
 }
@@ -274,7 +282,7 @@ static void BXDistributedListsChanged(CFNotificationCenterRef center, void *obse
         NSDictionary *payload = (__bridge NSDictionary *)userInfo;
         NSSet *black = BXIDSetFromValue(payload[@"black"]);
         NSSet *white = BXIDSetFromValue(payload[@"white"]);
-        BXLog([NSString stringWithFormat:@"BX420Fix v21 lists recv bid=%@ black=%lu white=%lu",
+        BXLog([NSString stringWithFormat:@"BX420Fix v22 lists recv bid=%@ black=%lu white=%lu",
                [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"",
                (unsigned long)black.count, (unsigned long)white.count]);
         dispatch_async(dispatch_get_main_queue(), ^{ BXApplyGlobalLists(black, white, 1); });
@@ -358,7 +366,7 @@ static void BXLogDenied(BXOwner owner) {
     NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
     BOOL black = [sBXGlobalBlackSet containsObject:bid];
     BOOL white = [sBXGlobalWhiteSet containsObject:bid];
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 denied owner=%ld bid=%@ global=%d black=%d white=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 denied owner=%ld bid=%@ global=%d black=%d white=%d",
            (long)owner, bid, black && !white, black, white]);
 }
 
@@ -376,7 +384,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v21 leftPan enabled value missing");
+        BXLog(@"BX420Fix v22 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -396,7 +404,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -446,7 +454,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -519,7 +527,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v21 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v22 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -853,7 +861,7 @@ static void BXHookOwnDelegate(void) {
     if (!cls) {
         if (!sBXLoggedHookStatus) {
             sBXLoggedHookStatus = YES;
-            BXLog([NSString stringWithFormat:@"BX420Fix v21 hook miss class bid=%@",
+            BXLog([NSString stringWithFormat:@"BX420Fix v22 hook miss class bid=%@",
                    [NSBundle mainBundle].bundleIdentifier ?: @""]);
         }
         return;
@@ -863,7 +871,7 @@ static void BXHookOwnDelegate(void) {
     if (!begin || !action) {
         if (!sBXLoggedHookStatus) {
             sBXLoggedHookStatus = YES;
-            BXLog([NSString stringWithFormat:@"BX420Fix v21 hook miss method bid=%@ begin=%d action=%d",
+            BXLog([NSString stringWithFormat:@"BX420Fix v22 hook miss method bid=%@ begin=%d action=%d",
                    [NSBundle mainBundle].bundleIdentifier ?: @"", begin != NULL, action != NULL]);
         }
         return;
@@ -874,7 +882,7 @@ static void BXHookOwnDelegate(void) {
     method_setImplementation(action, (IMP)BXPatchedOwnAction);
     sBXDelegateHooked = YES;
     sBXLoggedHookStatus = YES;
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 own delegate hooked bid=%@",
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 own delegate hooked bid=%@",
            [NSBundle mainBundle].bundleIdentifier ?: @""]);
 }
 
@@ -980,7 +988,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v21 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v22 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -998,7 +1006,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -1036,7 +1044,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v21 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v22 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1133,7 +1141,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v21 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v22 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -1164,7 +1172,7 @@ __attribute__((constructor)) static void BXInit(void) {
         NSString *lowerBid = [bid lowercaseString] ?: @"";
         sBXSpringBoardLike = [lowerBid isEqualToString:@"com.apple.springboard"] ||
                              [lowerBid isEqualToString:@"com.apple.preferences"];
-        BXLog([NSString stringWithFormat:@"BX420Fix v21 enter bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v22 enter bid=%@", bid]);
         BXRegisterDistributedLists();
         BXSchedulePreferenceHeal(YES);
         BXScheduleGlobalBlocklistReload();
@@ -1208,6 +1216,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v21 loaded bid=%@ sb=%d", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v22 loaded bid=%@ sb=%d", bid, sBXSpringBoardLike]);
     }
 }
