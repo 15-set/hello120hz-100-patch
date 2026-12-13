@@ -141,12 +141,10 @@ static BOOL BXReadBool(NSString *domain, NSString *key, BOOL fallback) {
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
 }
 
-/* v49: 对齐 pancake 的实时偏好读取。leftPan.dylib 是闭源二进制，
- * 用 initWithSuiteName 装载时读一次 enabled 就缓存，且不监听任何
- * ReloadPrefs 通知——这是左滑开关必须删后台才生效的唯一原因。
- * 这里把 leftPan suite 实例对 enabled 的读取重定向到整合开关域的
- * 实时值，等价于 pancake 的 HBPreferences 每次读实时偏好。
- * 不改任何手势逻辑、不碰系统原生返回、不引入豁免 App 判定。 */
+/* v50: leftPan.dylib 装载时读一次 enabled 就缓存、二进制无任何通知监听，
+ * 这是左滑开关必须删后台才生效的根因。两个手段对齐 pancake 的实时偏好：
+ *  (a) hook NSUserDefaults，leftPan suite 读 enabled 时返回整合域实时值；
+ *  (b) 收到开关通知时同步刷新 sBXProviderRules，让门控用新值（见 BXSettingsChanged）。 */
 static char kBXLeftPanDefaultsKey;
 static IMP sBXOrigInitSuite;
 static IMP sBXOrigObjectForKey;
@@ -525,7 +523,7 @@ static void BXNotifyPanCakeReload(void) {
 
 static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
-    /* v49: 权威值取整合开关域；不能从 leftPanPrefs 自己读（那等于没同步）。 */
+    /* v50: 权威值取整合开关域；不能再从左滑自己域读（那等于没同步）。 */
     NSNumber *enabled = @(BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
                                      BXReadBool(domain, @"enabled", YES)));
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -1597,9 +1595,14 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
     BOOL leftPan = name && CFStringCompare(name, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), 0) == kCFCompareEqualTo;
     BOOL preferencesProcess = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"];
     dispatch_async(dispatch_get_main_queue(), ^{
+        /* v50: 关键点——收到开关通知立刻同步刷新门控缓存。42 只在 ctor 读一次，
+         * 拨开关后 BXApplyMasterSwitch 仍用旧 lpEnabled，导致必须删后台。 */
+        sBXProviderRules = BXReadProviderRules();
         BXScheduleGlobalBlocklistReload();
         if (preferencesProcess && pancake) BXNotifyPanCakeReload();
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
+        /* v50: 立即再补一轮门控，让当前已挂载的识别器当场按新值生效，不等 0.4s。 */
+        BXApplyMasterSwitch();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
         [sBXDisabledByUs removeAllObjects];
@@ -1675,6 +1678,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookSileoFixDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v49 loaded bid=%@ sb=%d lpPrefsLive=1", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v50 loaded bid=%@ sb=%d lpLive=1 gateSync=1", bid, sBXSpringBoardLike]);
     }
 }
