@@ -141,34 +141,20 @@ static BOOL BXReadBool(NSString *domain, NSString *key, BOOL fallback) {
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
 }
 
-/* ===== v52: 左滑开关热切换，覆盖导航栈所有层级（不依赖 tag / 缓存） ===== */
-/* 实时权威值：直接读整合域，绝不读 sBXProviderRules 缓存。 */
+/* ===== v54: 回到 v42 原生手势逻辑，零状态机侵入 =====
+ * 左滑方向由系统 _UINavigationInteractiveTransition 转场状态机判定。
+ * v49-v53 在 sendEvent/touchBegan/handleNavigationTransition 里 setEnabled
+ * 或拦 original，破坏了方向状态机 → “开→方向反、关→上一级还活”。
+ * 正解：
+ *  (a) 偏好实时化——leftPan suite 读 enabled 拿整合域实时值（对齐 pancake）；
+ *  (b) 拨开关通知时，遍历全局识别器表 sBXGestures 对所有已登记识别器
+ *      按实时开关 setEnabled——发生在手势之外，覆盖导航栈所有层级。
+ * 全程不碰转场方法、不改方向状态机。 */
 static BOOL BXLeftPanEnabledLive(void) {
     return BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
                       BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
 }
 
-/* BXPanOwnerKind 定义在下方，这里前向声明供本区块使用。 */
-static NSInteger BXPanOwnerKind(UIGestureRecognizer *g);
-
-/* 按 action 名识别 leftPan（kind==3），不依赖 setter hook 打的 tag。
- * 导航栈里早期创建的识别器没有 tag，但 action 名始终可查。 */
-static void BXSyncLeftPanViewTree(UIView *v, BOOL on, NSInteger *budget) {
-    if (!v || !budget || *budget <= 0) return;
-    for (UIGestureRecognizer *g in v.gestureRecognizers) {
-        *budget -= 1;
-        if (BXPanOwnerKind(g) == 3 && g.enabled != on) g.enabled = on;
-        if (*budget <= 0) return;
-    }
-    for (UIView *sub in v.subviews) {
-        *budget -= 1;
-        if (*budget <= 0) return;
-        BXSyncLeftPanViewTree(sub, on, budget);
-    }
-}
-
-/* leftPan 二进制无任何 Darwin 通知监听，装载读一次 enabled 就缓存。
- * hook NSUserDefaults，让 leftPan suite 读 enabled 时拿到整合域实时值。 */
 static char kBXLeftPanDefaultsKey;
 static IMP sBXOrigInitSuite;
 static IMP sBXOrigObjectForKey;
@@ -213,6 +199,27 @@ static void BXHookLeftPanPrefs(void) {
     method_setImplementation(b, (IMP)BXPatchedObjectForKey);
     method_setImplementation(c, (IMP)BXPatchedDictionaryRep);
     installed = YES;
+}
+
+/* 前置声明：真实实现在下方 */
+static BOOL BXOwnerAllowed(BXOwner owner);
+static BXOwner BXTaggedOwner(id obj);
+static BOOL BXAppExemptFromCoordinator(void);
+static NSDictionary *BXReadProviderRules(void);
+
+/* 拨开关时对所有已登记识别器按实时开关重设 enabled。
+ * 只在通知回调/生命周期回调调用（手势进行之外），覆盖导航栈每一级。 */
+static void BXApplyTaggedGestures(void) {
+    if (BXAppExemptFromCoordinator()) return;
+    if (!sBXProviderRules) sBXProviderRules = BXReadProviderRules();
+    if (!sBXGestures) return;
+    for (UIGestureRecognizer *g in sBXGestures) {
+        BXOwner owner = BXTaggedOwner(g);
+        if (!owner || owner == BXOwnerStock || owner == BXOwnerUnknown) continue;
+        BOOL on = BXOwnerAllowed(owner);
+        if (owner == BXOwnerLeftPan) on = BXLeftPanEnabledLive();
+        if (g.enabled != on) g.enabled = on;
+    }
 }
 
 static NSInteger BXReadInteger(NSString *domain, NSString *key, NSInteger fallback) {
@@ -536,7 +543,7 @@ static void BXNotifyPanCakeReload(void) {
 
 static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
-    /* v52: 权威值取整合开关域，不从左滑自己域回读。 */
+    /* v54: 权威值取整合域实时开关，不从左滑自己域回读。 */
     NSNumber *enabled = @(BXLeftPanEnabledLive());
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
@@ -935,9 +942,9 @@ static void BXHookProviderSetters(void) {
                 if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
                 if (![g isKindOfClass:[UIGestureRecognizer class]]) return;
                 BXTagGesture(g, owner);
-                /* v52: leftPan 归属识别器按实时开关强制 enabled；其它照旧。 */
-                BOOL want = (owner == BXOwnerLeftPan) ? BXLeftPanEnabledLive() : BXOwnerAllowed(owner);
-                if (g.enabled != want) g.enabled = want;
+                /* leftPan 在装载时一次性读取自己的 plist、之后不再热加载，
+                 * 所以这里在每次被赋值识别器时直接按整合域强制 enabled。 */
+                if (g.enabled != BXOwnerAllowed(owner)) g.enabled = BXOwnerAllowed(owner);
             });
             method_setImplementation(method, replacement);
             [hooked addObject:key];
@@ -1083,18 +1090,6 @@ static BOOL sBXTrackFired;
 
 static void BXPatchedSendEvent(UIWindow *win, SEL _cmd, UIEvent *event) {
     @try {
-        /* v53: 所有非豁免 App 每次触摸开始，按实时开关同步可见视图树里
-         * 的 leftPan 识别器（覆盖导航栈每一级/退桌面识别器）。只 setEnabled，
-         * 不介入系统转场判定链，不改变返回方向。 */
-        if (!BXAppExemptFromCoordinator()) {
-            for (UITouch *syncTouch in [event allTouches]) {
-                if (syncTouch.phase == UITouchPhaseBegan) {
-                    NSInteger lpBudget = 3000;
-                    BXSyncLeftPanViewTree(win, BXLeftPanEnabledLive(), &lpBudget);
-                    break;
-                }
-            }
-        }
         if (BXAppExemptFromCoordinator()) {
             for (UITouch *touch in [event allTouches]) {
                 CGPoint p = [touch locationInView:win];
@@ -1222,9 +1217,6 @@ static void BXApplyMasterSwitch(void) {
         }
         /* leftPan 的识别器挂在普通子视图上，窗口层扫不到，需要下钻。 */
         BXGateViewTree(w, globalOn, pancakeOn, leftOn, 0, &budget);
-        /* v52: 再按 action 名同步 leftPan，不依赖 tag，覆盖早期创建的识别器。 */
-        NSInteger lpBudget = 3000;
-        BXSyncLeftPanViewTree(w, BXLeftPanEnabledLive(), &lpBudget);
     }
 }
 
@@ -1622,12 +1614,13 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
     BOOL leftPan = name && CFStringCompare(name, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), 0) == kCFCompareEqualTo;
     BOOL preferencesProcess = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"];
     dispatch_async(dispatch_get_main_queue(), ^{
-        /* v52: 收到开关通知立刻同步刷新门控缓存，拨完当场按新值生效。 */
+        /* v54: 拨完开关立刻刷新门控缓存 + 遍历全局识别器表重设 enabled。
+         * 覆盖导航栈所有层级；发生在通知回调、手势进行之外，不碰方向状态机。 */
         sBXProviderRules = BXReadProviderRules();
         BXScheduleGlobalBlocklistReload();
         if (preferencesProcess && pancake) BXNotifyPanCakeReload();
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
-        BXApplyMasterSwitch();
+        BXApplyTaggedGestures();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
         [sBXDisabledByUs removeAllObjects];
@@ -1667,6 +1660,7 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
                 BXHookSileoFixDelegate();
                 BXApplyMasterSwitch();
+                BXApplyTaggedGestures();
             }];
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
@@ -1677,6 +1671,7 @@ __attribute__((constructor)) static void BXInit(void) {
                     BXHookOwnDelegate();
                     BXHookSileoFixDelegate();
                     BXApplyMasterSwitch();
+                    BXApplyTaggedGestures();
                 });
             }];
         CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
@@ -1703,6 +1698,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookSileoFixDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v53 loaded bid=%@ sb=%d lpLiveNoInv=1", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v54 loaded bid=%@ sb=%d lpAllTag=1", bid, sBXSpringBoardLike]);
     }
 }
