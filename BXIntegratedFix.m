@@ -141,10 +141,8 @@ static BOOL BXReadBool(NSString *domain, NSString *key, BOOL fallback) {
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
 }
 
-/* v50: leftPan.dylib 装载时读一次 enabled 就缓存、二进制无任何通知监听，
- * 这是左滑开关必须删后台才生效的根因。两个手段对齐 pancake 的实时偏好：
- *  (a) hook NSUserDefaults，leftPan suite 读 enabled 时返回整合域实时值；
- *  (b) 收到开关通知时同步刷新 sBXProviderRules，让门控用新值（见 BXSettingsChanged）。 */
+/* v51: leftPan.dylib 装载时读一次 enabled 就缓存、二进制无任何通知监听。
+ * hook NSUserDefaults，让 leftPan suite 读 enabled 时返回整合域实时值。 */
 static char kBXLeftPanDefaultsKey;
 static IMP sBXOrigInitSuite;
 static IMP sBXOrigObjectForKey;
@@ -155,9 +153,7 @@ static BOOL BXIsLeftPanDefaults(id ud) {
 }
 
 static NSNumber *BXLeftPanLiveEnabled(void) {
-    BOOL on = BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
-                         BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
-    return @(on);
+    return @(BXLeftPanEnabledLive());
 }
 
 static id BXPatchedInitSuite(id self, SEL _cmd, NSString *suite) {
@@ -200,6 +196,12 @@ static void BXHookLeftPanPrefs(void) {
     method_setImplementation(objectForKey, (IMP)BXPatchedObjectForKey);
     method_setImplementation(dictRep, (IMP)BXPatchedDictionaryRep);
     installed = YES;
+}
+/* v51: 左滑开关的实时权威值，直接读整合域，绝不读 sBXProviderRules 缓存。
+ * 对齐 pancake 的“每次判定读实时偏好”。 */
+static BOOL BXLeftPanEnabledLive(void) {
+    return BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
+                      BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
 }
 
 static NSInteger BXReadInteger(NSString *domain, NSString *key, NSInteger fallback) {
@@ -523,9 +525,8 @@ static void BXNotifyPanCakeReload(void) {
 
 static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
-    /* v50: 权威值取整合开关域；不能再从左滑自己域读（那等于没同步）。 */
-    NSNumber *enabled = @(BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
-                                     BXReadBool(domain, @"enabled", YES)));
+    /* v51: 权威值取整合开关域，不能直接从左滑自己域读。 */
+    NSNumber *enabled = @(BXLeftPanEnabledLive());
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
@@ -923,9 +924,9 @@ static void BXHookProviderSetters(void) {
                 if (original) ((void (*)(id, SEL, id))original)(me, sel, g);
                 if (![g isKindOfClass:[UIGestureRecognizer class]]) return;
                 BXTagGesture(g, owner);
-                /* leftPan 在装载时一次性读取自己的 plist、之后不再热加载，
-                 * 所以这里在每次被赋值识别器时直接按整合域强制 enabled。 */
-                if (g.enabled != BXOwnerAllowed(owner)) g.enabled = BXOwnerAllowed(owner);
+                /* v51: leftPan 归属的识别器按实时开关强制 enabled；其它照旧。 */
+                BOOL want = (owner == BXOwnerLeftPan) ? BXLeftPanEnabledLive() : BXOwnerAllowed(owner);
+                if (g.enabled != want) g.enabled = want;
             });
             method_setImplementation(method, replacement);
             [hooked addObject:key];
@@ -949,8 +950,21 @@ static void BXHookHandleNavigationTransition(void) {
         if ([hooked containsObject:key]) continue;
         IMP original = method_getImplementation(method);
         IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
+            if (BXAppExemptFromCoordinator()) {
+                if (original) ((void (*)(id, SEL, id))original)(me, selector, g);
+                return;
+            }
             BXOwner owner = [g isKindOfClass:[UIGestureRecognizer class]] ?
                             BXOwnerForThirdParty(me, g) : BXOwnerUnknown;
+            /* v51: 核心修复——左滑识别器每次手势都按实时开关门控。
+             * leftPan 的识别器按导航控制器逐页创建，拨开关那一刻扫不到非顶层页；
+             * 这里在每次 handleNavigationTransition 实时判定，上一级/根级也不漏。 */
+            if (owner == BXOwnerLeftPan && !BXLeftPanEnabledLive()) {
+                if ([g respondsToSelector:@selector(setEnabled:)]) g.enabled = NO;
+                BXLog(@"BX420Fix v51 leftPan live-gated off");
+                BXFinishGesture(g);
+                return;
+            }
             BOOL pass = YES;
             if (owner != BXOwnerUnknown) pass = BXGateGesture(g, owner);
             if (pass && original) ((void (*)(id, SEL, id))original)(me, selector, g);
@@ -1595,13 +1609,11 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
     BOOL leftPan = name && CFStringCompare(name, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), 0) == kCFCompareEqualTo;
     BOOL preferencesProcess = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"];
     dispatch_async(dispatch_get_main_queue(), ^{
-        /* v50: 关键点——收到开关通知立刻同步刷新门控缓存。42 只在 ctor 读一次，
-         * 拨开关后 BXApplyMasterSwitch 仍用旧 lpEnabled，导致必须删后台。 */
+        /* v51: 收到开关通知立刻同步刷新门控缓存，拨完当场按新值生效。 */
         sBXProviderRules = BXReadProviderRules();
         BXScheduleGlobalBlocklistReload();
         if (preferencesProcess && pancake) BXNotifyPanCakeReload();
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
-        /* v50: 立即再补一轮门控，让当前已挂载的识别器当场按新值生效，不等 0.4s。 */
         BXApplyMasterSwitch();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
@@ -1678,6 +1690,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookSileoFixDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v50 loaded bid=%@ sb=%d lpLive=1 gateSync=1", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v51 loaded bid=%@ sb=%d lpLiveGate=1", bid, sBXSpringBoardLike]);
     }
 }
