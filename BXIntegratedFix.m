@@ -1410,6 +1410,7 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookProviderSetters();
                 BXHookHandleNavigationTransition();
                 BXHookOwnDelegate();
+                BXApplyMasterSwitch();
             }];
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) {
@@ -1418,6 +1419,7 @@ __attribute__((constructor)) static void BXInit(void) {
                     BXHookProviderSetters();
                     BXHookHandleNavigationTransition();
                     BXHookOwnDelegate();
+                    BXApplyMasterSwitch();
                 });
             }];
         CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
