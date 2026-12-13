@@ -39,7 +39,8 @@ static BOOL sBXPrefsHooked;
 static IMP sBXOriginalFileHandleForWriting;
 static BOOL sBXLogSuppressionHooked;
 static dispatch_queue_t sBXHealQueue;
-static NSSet *sBXGlobalBlockedIDs;
+static NSDictionary *sBXProviderRules;
+static NSDictionary *sBXProviderRules;
 
 static void BXLog(NSString *message) {
     @try {
@@ -121,54 +122,72 @@ static NSSet *BXReadGlobalBlocklist(void) {
     return ids;
 }
 
-static BOOL BXBXGlobalBlocked(NSString *bid) {
-    return bid.length && [BXReadGlobalBlocklist() containsObject:bid];
+static NSDictionary *BXReadProviderRules(void) {
+    return @{
+        @"globalEnabled": @(BXReadBool(@"com.colorblack.bottomx", @"GlobalSwipeBackEnabled", YES)),
+        @"edgeEnabled": @(BXReadBool(@"com.colorblack.bottomx", @"EdgeSwipeBackEnabled", YES)),
+        @"pcEnabled": @(BXReadBool(@"com.anthopak.pancake", @"enabled", YES)),
+        @"pcWhole": @(BXReadBool(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled", YES)),
+        @"pcRestore": @(BXReadBool(@"com.anthopak.pancake", @"restorePreviousVCEnabled", YES)),
+        @"lpEnabled": @(BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES)),
+        @"lpFilter": @(BXReadInteger(@"com.25mao.leftPanPrefs", @"filterMode", 0)),
+        @"globalIDs": BXReadGlobalBlocklist(),
+        @"pcIDs": BXReadIDSet(@"com.anthopak.pancake", @"blacklistedApps"),
+        @"lpIDs": BXReadIDSet(@"com.25mao.leftPanPrefs", @"selectedApplications"),
+    };
 }
 
 static void BXScheduleGlobalBlocklistReload(void) {
     if (!sBXHealQueue)
         sBXHealQueue = dispatch_queue_create("com.king.globalback.preferences.heal", DISPATCH_QUEUE_SERIAL);
     dispatch_async(sBXHealQueue, ^{
-        NSSet *ids = BXReadGlobalBlocklist();
-        dispatch_async(dispatch_get_main_queue(), ^{ sBXGlobalBlockedIDs = ids; });
+        NSDictionary *rules = BXReadProviderRules();
+        dispatch_async(dispatch_get_main_queue(), ^{ sBXProviderRules = rules; });
     });
 }
 
-static BOOL BXCurrentAppGlobalBlocked(void) {
-    NSString *bid = [NSBundle mainBundle].bundleIdentifier;
-    if (!bid.length) return NO;
-    /* 后台缓存尚未就绪时仅在第一次手势补读一次，之后只查内存。 */
-    if (!sBXGlobalBlockedIDs) sBXGlobalBlockedIDs = BXReadGlobalBlocklist();
-    return [sBXGlobalBlockedIDs containsObject:bid];
-}
-
 static BOOL BXOwnerAllowed(BXOwner owner) {
+    /* 后台缓存尚未就绪时仅第一次补读；正常手势只访问内存。 */
+    if (!sBXProviderRules) sBXProviderRules = BXReadProviderRules();
     NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    BOOL globalBlocked = [sBXProviderRules[@"globalIDs"] containsObject:bid];
+    BOOL pcBlocked = [sBXProviderRules[@"pcIDs"] containsObject:bid];
+    BOOL lpSelected = [sBXProviderRules[@"lpIDs"] containsObject:bid];
     switch (owner) {
         case BXOwnerBXGlobal:
-            return BXReadBool(@"com.colorblack.bottomx", @"GlobalSwipeBackEnabled", YES) &&
-                   !BXBXGlobalBlocked(bid);
+            return [sBXProviderRules[@"globalEnabled"] boolValue] && !globalBlocked;
         case BXOwnerBXEdge:
-            return BXReadBool(@"com.colorblack.bottomx", @"EdgeSwipeBackEnabled", YES);
+            return [sBXProviderRules[@"edgeEnabled"] boolValue];
         case BXOwnerPanCakeGlobal:
-            return BXReadBool(@"com.anthopak.pancake", @"enabled", YES) &&
-                   BXReadBool(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled", YES) &&
-                   ![BXReadIDSet(@"com.anthopak.pancake", @"blacklistedApps") containsObject:bid];
+            return [sBXProviderRules[@"pcEnabled"] boolValue] &&
+                   [sBXProviderRules[@"pcWhole"] boolValue] && !pcBlocked;
         case BXOwnerPanCakeRestore:
-            return BXReadBool(@"com.anthopak.pancake", @"enabled", YES) &&
-                   BXReadBool(@"com.anthopak.pancake", @"restorePreviousVCEnabled", YES) &&
-                   ![BXReadIDSet(@"com.anthopak.pancake", @"blacklistedApps") containsObject:bid];
+            return [sBXProviderRules[@"pcEnabled"] boolValue] &&
+                   [sBXProviderRules[@"pcRestore"] boolValue] && !pcBlocked;
         case BXOwnerLeftPan: {
-            if (!BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES)) return NO;
-            BOOL selected = [BXReadIDSet(@"com.25mao.leftPanPrefs", @"selectedApplications") containsObject:bid];
-            BOOL whitelist = BXReadInteger(@"com.25mao.leftPanPrefs", @"filterMode", 0) == 1;
-            return whitelist ? selected : !selected;
+            if (![sBXProviderRules[@"lpEnabled"] boolValue]) return NO;
+            BOOL whitelist = [sBXProviderRules[@"lpFilter"] integerValue] == 1;
+            return whitelist ? lpSelected : !lpSelected;
         }
         case BXOwnerStock:
-            return YES;
+        case BXOwnerUnknown:
         default:
             return YES;
     }
+}
+
+static BOOL BXCurrentAppGlobalBlocked(void) {
+    return !BXOwnerAllowed(BXOwnerBXGlobal);
+}
+
+static void BXLogDenied(BXOwner owner) {
+    static NSMutableSet *logged;
+    if (!logged) logged = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%ld", (long)owner];
+    if ([logged containsObject:key]) return;
+    [logged addObject:key];
+    BXLog([NSString stringWithFormat:@"BX420Fix v9 denied owner=%ld bid=%@", (long)owner,
+           [NSBundle mainBundle].bundleIdentifier ?: @""]);
 }
 
 static void BXNotifyPanCakeReload(void) {
@@ -185,7 +204,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v8 leftPan enabled value missing");
+        BXLog(@"BX420Fix v9 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -205,7 +224,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v8 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v9 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -255,7 +274,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v8 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v9 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -329,7 +348,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v8 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v9 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -423,6 +442,13 @@ static BOOL BXGateGesture(UIGestureRecognizer *g, BXOwner owner) {
     if (state != UIGestureRecognizerStateBegan && state != UIGestureRecognizerStateChanged)
         return !suppressed;
     if (suppressed) return NO;
+    BOOL accepted = [objc_getAssociatedObject(g, &kBXDecisionKey) boolValue];
+    if (!accepted && owner != BXOwnerUnknown && owner != BXOwnerStock && !BXOwnerAllowed(owner)) {
+        objc_setAssociatedObject(g, &kBXSuppressedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (sBXActiveGesture == g) { sBXActiveGesture = nil; sBXActiveAt = 0; }
+        BXLogDenied(owner);
+        return NO;
+    }
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     UIGestureRecognizer *active = sBXActiveGesture;
@@ -447,6 +473,7 @@ static BOOL BXGateGesture(UIGestureRecognizer *g, BXOwner owner) {
     }
     sBXActiveGesture = g;
     sBXActiveAt = now;
+    objc_setAssociatedObject(g, &kBXDecisionKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return YES;
 }
 
@@ -625,7 +652,10 @@ static BOOL BXPatchedOwnShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g) {
         ((BOOL (*)(id, SEL, id))sBXOriginalShouldBegin)(self, _cmd, g) : YES;
     if (!result || ![g isKindOfClass:[UIPanGestureRecognizer class]]) return result;
     BXOwner owner = BXOwnerForOwnPan((UIPanGestureRecognizer *)g);
-    if (owner == BXOwnerBXGlobal && BXCurrentAppGlobalBlocked()) return NO;
+    if (owner == BXOwnerBXGlobal && BXCurrentAppGlobalBlocked()) {
+        BXLogDenied(owner);
+        return NO;
+    }
     BXTagGesture(g, owner);
     return YES;
 }
@@ -633,6 +663,7 @@ static BOOL BXPatchedOwnShouldBegin(id self, SEL _cmd, UIGestureRecognizer *g) {
 static void BXPatchedOwnAction(id self, SEL _cmd, UIPanGestureRecognizer *g) {
     BXOwner owner = BXOwnerForOwnPan(g);
     if (owner == BXOwnerBXGlobal && BXCurrentAppGlobalBlocked()) {
+        BXLogDenied(owner);
         BXFinishGesture(g);
         return;
     }
@@ -762,7 +793,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v8 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v9 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -780,7 +811,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v8 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v9 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -818,7 +849,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v8 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v9 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -915,7 +946,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v8 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v9 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -926,10 +957,8 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
                             CFStringCompare(name, CFSTR("com.anthopak.pancake.registerPrefs"), 0) == kCFCompareEqualTo);
     BOOL leftPan = name && CFStringCompare(name, CFSTR("com.25mao.leftPanPrefs/ReloadPrefs"), 0) == kCFCompareEqualTo;
     BOOL preferencesProcess = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"];
-    BOOL globalSettings = name && (CFStringCompare(name, CFSTR("com.colorblack.bottomx.settings.changed"), 0) == kCFCompareEqualTo ||
-                                   CFStringCompare(name, CFSTR("com.king.globalback.integrated.changed"), 0) == kCFCompareEqualTo);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (globalSettings) BXScheduleGlobalBlocklistReload();
+        BXScheduleGlobalBlocklistReload();
         if (preferencesProcess && pancake) BXNotifyPanCakeReload();
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
         sBXActiveGesture = nil;
@@ -975,6 +1004,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v8 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v9 loaded bid=%@", bid]);
     }
 }
