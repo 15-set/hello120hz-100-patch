@@ -5,6 +5,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+/* iOS 公共 SDK 未声明分布式通知中心，运行时存在（工作版单插件同样使用）。 */
+extern CFNotificationCenterRef CFNotificationCenterGetDistributedCenter(void);
+
 /* 0.4.20 三合一整合协调层：原三套手势保持不变，在这里执行实时开关门控、
  * 同一次触摸的单提供方仲裁，以及两个整合黑名单的完整 App 枚举。 */
 
