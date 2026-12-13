@@ -961,22 +961,6 @@ static void BXHookHandleNavigationTransition(void) {
         if ([hooked containsObject:key]) continue;
         IMP original = method_getImplementation(method);
         IMP replacement = imp_implementationWithBlock(^void(id me, UIGestureRecognizer *g) {
-            NSInteger kind = [g isKindOfClass:[UIGestureRecognizer class]] ?
-                             BXPanOwnerKind(g) : 0;
-            /* v52: leftPan 识别器每次手势按实时开关双向门控——不依赖 tag，
-             * 覆盖导航栈所有层级；关就拦掉、开就恢复 enabled 再走原手势。 */
-            if (kind == 3) {
-                BOOL live = BXLeftPanEnabledLive();
-                if (g.enabled != live) g.enabled = live;
-                if (!live) {
-                    BXLog(@"BX420Fix v52 leftPan live-gated off");
-                    BXFinishGesture(g);
-                    return;
-                }
-                if (original) ((void (*)(id, SEL, id))original)(me, selector, g);
-                BXFinishGesture(g);
-                return;
-            }
             BXOwner owner = [g isKindOfClass:[UIGestureRecognizer class]] ?
                             BXOwnerForThirdParty(me, g) : BXOwnerUnknown;
             BOOL pass = YES;
@@ -1099,6 +1083,18 @@ static BOOL sBXTrackFired;
 
 static void BXPatchedSendEvent(UIWindow *win, SEL _cmd, UIEvent *event) {
     @try {
+        /* v53: 所有非豁免 App 每次触摸开始，按实时开关同步可见视图树里
+         * 的 leftPan 识别器（覆盖导航栈每一级/退桌面识别器）。只 setEnabled，
+         * 不介入系统转场判定链，不改变返回方向。 */
+        if (!BXAppExemptFromCoordinator()) {
+            for (UITouch *syncTouch in [event allTouches]) {
+                if (syncTouch.phase == UITouchPhaseBegan) {
+                    NSInteger lpBudget = 3000;
+                    BXSyncLeftPanViewTree(win, BXLeftPanEnabledLive(), &lpBudget);
+                    break;
+                }
+            }
+        }
         if (BXAppExemptFromCoordinator()) {
             for (UITouch *touch in [event allTouches]) {
                 CGPoint p = [touch locationInView:win];
@@ -1106,10 +1102,6 @@ static void BXPatchedSendEvent(UIWindow *win, SEL _cmd, UIEvent *event) {
                     sBXTrackStart = p;
                     sBXTracking = YES;
                     sBXTrackFired = NO;
-                    /* v52: 每次触摸开始，按实时开关同步当前可见视图树里
-                     * 所有 leftPan 识别器（覆盖导航栈每一级/退桌面识别器）。 */
-                    NSInteger lpBudget = 3000;
-                    BXSyncLeftPanViewTree(win, BXLeftPanEnabledLive(), &lpBudget);
                 } else if (touch.phase == UITouchPhaseMoved) {
                     /* 与全局手势一致：滑动过程中越过阈值立即返回，不等抬手。 */
                     CGFloat dx = p.x - sBXTrackStart.x;
@@ -1711,6 +1703,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookSileoFixDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v52 loaded bid=%@ sb=%d lpLiveAll=1", bid, sBXSpringBoardLike]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v53 loaded bid=%@ sb=%d lpLiveNoInv=1", bid, sBXSpringBoardLike]);
     }
 }
