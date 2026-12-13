@@ -119,9 +119,62 @@ static NSSet *BXReadGlobalBlocklist(void) {
     return BXReadIDSet(@"com.colorblack.bottomx", @"UserBlocklist");
 }
 
+static void BXWriteGlobalValue(NSString *key, id value) {
+    if (!key || !value) return;
+    if ([value isKindOfClass:[NSSet class]]) value = [(NSSet *)value allObjects];
+    @try {
+        NSString *domain = @"com.colorblack.bottomx";
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+        for (NSString *dir in @[@"/var/jb/var/mobile/Library/Preferences", @"/var/mobile/Library/Preferences"]) {
+            NSString *path = [dir stringByAppendingPathComponent:@"com.colorblack.bottomx.plist"];
+            NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:path];
+            if (disk) [dict addEntriesFromDictionary:disk];
+        }
+        NSDictionary *current = [ud persistentDomainForName:domain];
+        if (current) [dict addEntriesFromDictionary:current];
+        dict[key] = value;
+        [ud setPersistentDomain:dict forName:domain];
+        [ud synchronize];
+        CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)value,
+                                 (__bridge CFStringRef)domain);
+        CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
+        for (NSString *dir in @[@"/var/mobile/Library/Preferences", @"/var/jb/var/mobile/Library/Preferences"]) {
+            NSString *path = [dir stringByAppendingPathComponent:@"com.colorblack.bottomx.plist"];
+            if ([dict writeToFile:path atomically:YES])
+                [[NSFileManager defaultManager] setAttributes:@{ NSFilePosixPermissions: @0644 }
+                                                ofItemAtPath:path error:nil];
+        }
+    } @catch (__unused NSException *e) { }
+}
+
+static void BXNormalizeGlobalBlacklistSchema(void) {
+    NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
+    if (![bid isEqualToString:@"com.apple.springboard"] && ![bid isEqualToString:@"com.apple.preferences"]) return;
+    NSString *domain = @"com.colorblack.bottomx";
+    if (BXReadInteger(domain, @"GlobalBlacklistSchemaVersion", 0) >= 1) return;
+    NSDictionary *backupKeys = @{
+        @"UserBlocklist": @"LegacyUserBlocklistBackup",
+        @"UserWhitelist": @"LegacyUserWhitelistBackup",
+        @"EffectiveMode": @"LegacyEffectiveModeBackup",
+    };
+    for (NSString *key in backupKeys) {
+        id old = BXReadValue(domain, key);
+        NSString *backup = backupKeys[key];
+        if (old && !BXReadValue(domain, backup)) BXWriteGlobalValue(backup, old);
+    }
+    BXWriteGlobalValue(@"EffectiveMode", @"BlocklistOnly");
+    BXWriteGlobalValue(@"UserBlocklist", @[]);
+    BXWriteGlobalValue(@"GlobalBlacklistSchemaVersion", @1);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), kBXChanged, NULL, NULL, YES);
+    BXLog(@"BX420Fix v13 global blacklist reset; legacy values backed up");
+}
+
 static NSDictionary *BXReadProviderRules(void) {
     return @{
         @"globalEnabled": @(BXReadBool(@"com.colorblack.bottomx", @"GlobalSwipeBackEnabled", YES)),
+        @"globalMode": BXReadValue(@"com.colorblack.bottomx", @"EffectiveMode") ?: @"",
+        @"globalSchema": @(BXReadInteger(@"com.colorblack.bottomx", @"GlobalBlacklistSchemaVersion", 0)),
         @"pcEnabled": @(BXReadBool(@"com.anthopak.pancake", @"enabled", YES)),
         @"pcWhole": @(BXReadBool(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled", YES)),
         @"pcRestore": @(BXReadBool(@"com.anthopak.pancake", @"restorePreviousVCEnabled", YES)),
@@ -137,6 +190,7 @@ static void BXScheduleGlobalBlocklistReload(void) {
     if (!sBXHealQueue)
         sBXHealQueue = dispatch_queue_create("com.king.globalback.preferences.heal", DISPATCH_QUEUE_SERIAL);
     dispatch_async(sBXHealQueue, ^{
+        BXNormalizeGlobalBlacklistSchema();
         NSDictionary *rules = BXReadProviderRules();
         dispatch_async(dispatch_get_main_queue(), ^{
             sBXProviderRules = rules;
@@ -144,8 +198,8 @@ static void BXScheduleGlobalBlocklistReload(void) {
             if (!sBXLoggedRulesReady) {
                 sBXLoggedRulesReady = YES;
                 BOOL hit = [rules[@"globalIDs"] containsObject:bid];
-                BXLog([NSString stringWithFormat:@"BX420Fix v12 ready bid=%@ global=%d ids=%lu",
-                       bid, hit, (unsigned long)[rules[@"globalIDs"] count]]);
+                BXLog([NSString stringWithFormat:@"BX420Fix v13 ready bid=%@ global=%d ids=%lu mode=%@ schema=%@",
+                       bid, hit, (unsigned long)[rules[@"globalIDs"] count], rules[@"globalMode"], rules[@"globalSchema"]]);
             }
         });
     });
@@ -194,7 +248,7 @@ static void BXLogDenied(BXOwner owner) {
     if ([logged containsObject:key]) return;
     [logged addObject:key];
     NSString *bid = [[NSBundle mainBundle].bundleIdentifier lowercaseString] ?: @"";
-    BXLog([NSString stringWithFormat:@"BX420Fix v12 denied owner=%ld bid=%@ global=%d", (long)owner,
+    BXLog([NSString stringWithFormat:@"BX420Fix v13 denied owner=%ld bid=%@ global=%d", (long)owner,
            bid, [sBXProviderRules[@"globalIDs"] containsObject:bid]]);
 }
 
@@ -212,7 +266,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v12 leftPan enabled value missing");
+        BXLog(@"BX420Fix v13 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -232,7 +286,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v12 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v13 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -282,7 +336,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v12 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v13 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -304,6 +358,8 @@ static NSUInteger BXHealPreferences(void) {
     if (BXHealDomain(@"com.colorblack.bottomx", @{
         @"MasterEnabled": @YES,
         @"GlobalSwipeBackEnabled": @YES,
+        @"EffectiveMode": @"BlocklistOnly",
+        @"UserBlocklist": @[],
     }, NO)) changed |= 4;
     return changed;
 }
@@ -355,7 +411,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v12 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v13 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -802,7 +858,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v12 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v13 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -820,7 +876,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v12 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v13 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -858,7 +914,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v12 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v13 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -955,7 +1011,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v12 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v13 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -1013,6 +1069,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v12 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v13 loaded bid=%@", bid]);
     }
 }
