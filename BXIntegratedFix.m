@@ -152,6 +152,8 @@ static BOOL BXOwnerAllowed(BXOwner owner) {
     BOOL globalBlocked = [sBXProviderRules[@"globalIDs"] containsObject:bid];
     BOOL pcBlocked = [sBXProviderRules[@"pcIDs"] containsObject:bid];
     BOOL lpSelected = [sBXProviderRules[@"lpIDs"] containsObject:bid];
+    /* 整合页全局黑名单定义为停用本插件的全部返回手势，优先于各子名单。 */
+    if (owner != BXOwnerUnknown && owner != BXOwnerStock && globalBlocked) return NO;
     switch (owner) {
         case BXOwnerBXGlobal:
             return [sBXProviderRules[@"globalEnabled"] boolValue] && !globalBlocked;
@@ -185,8 +187,9 @@ static void BXLogDenied(BXOwner owner) {
     NSString *key = [NSString stringWithFormat:@"%ld", (long)owner];
     if ([logged containsObject:key]) return;
     [logged addObject:key];
-    BXLog([NSString stringWithFormat:@"BX420Fix v9 denied owner=%ld bid=%@", (long)owner,
-           [NSBundle mainBundle].bundleIdentifier ?: @""]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v10 denied owner=%ld bid=%@ global=%d", (long)owner,
+           [NSBundle mainBundle].bundleIdentifier ?: @"",
+           [sBXProviderRules[@"globalIDs"] containsObject:[NSBundle mainBundle].bundleIdentifier ?: @""]]);
 }
 
 static void BXNotifyPanCakeReload(void) {
@@ -203,7 +206,7 @@ static void BXSyncLeftPanEnabled(void) {
     NSString *domain = @"com.25mao.leftPanPrefs";
     id value = BXReadValue(domain, @"enabled");
     if (![value respondsToSelector:@selector(boolValue)]) {
-        BXLog(@"BX420Fix v9 leftPan enabled value missing");
+        BXLog(@"BX420Fix v10 leftPan enabled value missing");
         return;
     }
     NSNumber *enabled = @([value boolValue]);
@@ -223,7 +226,7 @@ static void BXSyncLeftPanEnabled(void) {
         NSString *path = [dir stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
         @try { [dict writeToFile:path atomically:YES]; } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v9 leftPan enabled synced=%@", enabled]);
+    BXLog([NSString stringWithFormat:@"BX420Fix v10 leftPan enabled synced=%@", enabled]);
 }
 
 static NSArray *BXPreferencePaths(NSString *domain) {
@@ -273,7 +276,7 @@ static BOOL BXHealDomain(NSString *domain, NSDictionary *defaults, BOOL requireS
                                                     ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v9 healed %@ keys=[%@] standardFile=%d",
+    BXLog([NSString stringWithFormat:@"BX420Fix v10 healed %@ keys=[%@] standardFile=%d",
            domain, [restored componentsJoinedByString:@","], standardOK]);
     return YES;
 }
@@ -347,7 +350,7 @@ static void BXLogPreferenceSnapshot(void) {
     id pcBlack = BXReadValue(@"com.anthopak.pancake", @"blacklistedApps");
     id lpBlack = BXReadValue(@"com.25mao.leftPanPrefs", @"selectedApplications");
     BXLog([NSString stringWithFormat:
-        @"BX420Fix v9 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
+        @"BX420Fix v10 prefs bid=%@ pc=%@ whole=%@ restore=%@ pcBlack=%ld lp=%@ filter=%@ lpBlack=%ld global=%@ edge=%@",
         bid,
         BXReadValue(@"com.anthopak.pancake", @"enabled"),
         BXReadValue(@"com.anthopak.pancake", @"backGestureOnWholePageEnabled"),
@@ -792,7 +795,7 @@ static void BXPublishApplications(void) {
     if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
     NSArray *apps = BXAllApplications(NO);
     if (!apps.count) {
-        BXLog(@"BX420Fix v9 SpringBoard app enumeration returned zero; kept previous list");
+        BXLog(@"BX420Fix v10 SpringBoard app enumeration returned zero; kept previous list");
         return;
     }
     NSDictionary *published = @{ @"apps": apps };
@@ -810,7 +813,7 @@ static void BXPublishApplications(void) {
                                              ofItemAtPath:path error:nil];
         } @catch (__unused NSException *e) { }
     }
-    BXLog([NSString stringWithFormat:@"BX420Fix v9 SpringBoard published apps=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v10 SpringBoard published apps=%lu",
            (unsigned long)apps.count]);
 }
 
@@ -848,7 +851,7 @@ static NSArray *BXBuildAppSpecifiers(id me) {
     NSSet *selected = BXReadIDSet(domain, key);
     objc_setAssociatedObject(me, &kBXSelectionKey, selected, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray *apps = BXAllApplications(YES);
-    BXLog([NSString stringWithFormat:@"BX420Fix v9 app list domain=%@ count=%lu",
+    BXLog([NSString stringWithFormat:@"BX420Fix v10 app list domain=%@ count=%lu",
            domain, (unsigned long)apps.count]);
     if (!apps.count && !objc_getAssociatedObject(me, &kBXRetryKey)) {
         objc_setAssociatedObject(me, &kBXRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -945,7 +948,7 @@ static void BXHookPreferenceList(void) {
     }
     objc_setAssociatedObject((id)cls, &kBXPrefPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sBXPrefsHooked = YES;
-    BXLog(@"BX420Fix v9 app-list controller patched (system apps included)");
+    BXLog(@"BX420Fix v10 app-list controller patched (system apps included)");
 }
 
 #pragma mark - Install
@@ -1003,6 +1006,6 @@ __attribute__((constructor)) static void BXInit(void) {
                 BXHookOwnDelegate();
             });
         }
-        BXLog([NSString stringWithFormat:@"BX420Fix v9 loaded bid=%@", bid]);
+        BXLog([NSString stringWithFormat:@"BX420Fix v10 loaded bid=%@", bid]);
     }
 }
