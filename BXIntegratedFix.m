@@ -813,6 +813,31 @@ static BXOwner BXOwnerFromAssociations(id obj, UIGestureRecognizer *g) {
     return BXOwnerUnknown;
 }
 
+/* v48: 只靠关联对象精确确认是 leftPan 的识别器（screenEdge/screenDismiss），
+ * 不猜 delegate/action，避免把系统原生导航返回误当成 leftPan。用于豁免 App
+ * （Sileo/陌陌）里单独给“左滑手势返回”开关开一条门控通道。 */
+static BOOL BXLeftPanByAssociation(UIGestureRecognizer *g) {
+    if (!g || ![g isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
+    /* 已被协调层明确标记成 LeftPan 的直接认（Sileo 里 owner=5 的手势多来自
+     * delegate/右边缘推断，没有 screenEdge 关联键）。 */
+    if (BXTaggedOwner(g) == BXOwnerLeftPan) return YES;
+    if (BXOwnerFromAssociations(nil, g) == BXOwnerLeftPan) return YES;
+    UIViewController *top = BXTopController();
+    UINavigationController *nav = BXNavigationForGesture(g);
+    NSMutableArray *objects = [NSMutableArray arrayWithCapacity:8];
+    for (id obj in @[g.view ?: [NSNull null], g.view.window ?: [NSNull null],
+                     top ?: [NSNull null], nav ?: [NSNull null]]) {
+        if (obj != [NSNull null]) [objects addObject:obj];
+    }
+    UIResponder *r = g.view;
+    NSInteger guard = 0;
+    while (r && guard++ < 12) { [objects addObject:r]; r = r.nextResponder; }
+    for (id obj in objects) {
+        if (BXOwnerFromAssociations(obj, g) == BXOwnerLeftPan) return YES;
+    }
+    return NO;
+}
+
 static BXOwner BXOwnerForThirdParty(id target, UIGestureRecognizer *g) {
     BXOwner owner = BXTaggedOwner(g);
     if (owner != BXOwnerUnknown) return owner;
@@ -886,13 +911,29 @@ static IMP sBXOriginalSetEnabled;
 /* 子插件会在自己的时序里把 enabled 重新写回 YES，这里把“被我们判负的识别器”
  * 的重新启用直接吞掉，保证面板开关不会被悄悄覆盖。 */
 static void BXPatchedSetEnabled(UIGestureRecognizer *me, SEL cmd, BOOL on) {
-    if (on && !sBXSettingEnabled && !BXAppExemptFromCoordinator() &&
-        [me isKindOfClass:[UIPanGestureRecognizer class]]) {
-        BXOwner owner = BXTaggedOwner(me);
-        if (!owner) owner = BXOwnerForThirdParty(nil, me);
-        if (owner && owner != BXOwnerStock && !BXOwnerAllowed(owner)) {
-            BXLogDenied(owner);
-            return;
+    /* v48: 豁免 App（Sileo/陌陌）整体仍放行协调层，但“左滑手势返回”开关
+     * 必须即时生效。这里仅对关联对象可精确确认的 leftPan 识别器开小灶：
+     * 关闭状态下拦截它被子插件重新写回 YES；其余手势/开关行为完全不变。 */
+    if (on && !sBXSettingEnabled && [me isKindOfClass:[UIPanGestureRecognizer class]]) {
+        BOOL exempt = BXAppExemptFromCoordinator();
+        if (exempt) {
+            if (BXLeftPanByAssociation(me) &&
+                !BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
+                            BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES))) {
+                static NSMutableSet *seen;
+                if (!seen) seen = [NSMutableSet set];
+                NSString *k = NSStringFromClass([me class]) ?: @"?";
+                if (![seen containsObject:k]) { [seen addObject:k]; BXLog(@"BX420Fix v48 exempt leftPan re-enable vetoed"); }
+                return;
+            }
+        } else if (!BXAppExemptFromCoordinator() &&
+                   [me isKindOfClass:[UIPanGestureRecognizer class]]) {
+            BXOwner owner = BXTaggedOwner(me);
+            if (!owner) owner = BXOwnerForThirdParty(nil, me);
+            if (owner && owner != BXOwnerStock && !BXOwnerAllowed(owner)) {
+                BXLogDenied(owner);
+                return;
+            }
         }
     }
     ((void (*)(id, SEL, char))sBXOriginalSetEnabled)(me, cmd, on);
@@ -1656,6 +1697,32 @@ static void BXHookPreferenceList(void) {
 
 #pragma mark - Install
 
+/* v48: 豁免 App（Sileo/陌陌）里协调层整体放行，leftPan 手势不经过 BXApplyMasterSwitch。
+ * 这里遍历 window 视图树，只把“关联对象精确确认为 leftPan”的识别器按左滑开关
+ * 立即置为 enabled 目标值，不动 pancake / 全局 / 系统原生任何手势。 */
+static void BXGateLeftPanInExemptApp(void) {
+    if (!BXAppExemptFromCoordinator()) return;
+    BOOL leftOn = BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled",
+                             BXReadBool(@"com.25mao.leftPanPrefs", @"enabled", YES));
+    NSInteger forced = 0;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+        NSInteger budget = 4000;
+        while (stack.count && budget-- > 0) {
+            UIView *v = [stack lastObject];
+            [stack removeLastObject];
+            for (UIGestureRecognizer *g in v.gestureRecognizers) {
+                if (![g isKindOfClass:[UIPanGestureRecognizer class]]) continue;
+                if (!BXLeftPanByAssociation(g)) continue;
+                if (g.enabled != leftOn) { BXForceEnabled(g, leftOn); forced++; }
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+    BXLog([NSString stringWithFormat:@"BX420Fix v48 exempt leftPan gate lp=%d forced=%ld",
+           leftOn, (long)forced]);
+}
+
 static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
                               CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     BOOL pancake = name && (CFStringCompare(name, CFSTR("com.anthopak.pancake/ReloadPrefs"), 0) == kCFCompareEqualTo ||
@@ -1666,6 +1733,7 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
         BXScheduleGlobalBlocklistReload();
         if (preferencesProcess && pancake) BXNotifyPanCakeReload();
         if (preferencesProcess && leftPan) BXSyncLeftPanEnabled();
+        BXGateLeftPanInExemptApp();
         sBXActiveGesture = nil;
         sBXActiveAt = 0;
         [sBXDisabledByUs removeAllObjects];
@@ -1673,7 +1741,7 @@ static void BXSettingsChanged(CFNotificationCenterRef center, void *observer,
          * 保证用户在设置里拨完开关、App 还没回前台也能立刻生效。 */
         for (int i = 1; i <= 2; i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.4 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ BXApplyMasterSwitch(); });
+                           dispatch_get_main_queue(), ^{ BXApplyMasterSwitch(); BXGateLeftPanInExemptApp(); });
         }
     });
 }
