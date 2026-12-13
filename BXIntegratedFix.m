@@ -1103,16 +1103,21 @@ static BOOL BXOwnerEnabledValue(BXOwner owner, BOOL globalOn, BOOL pancakeOn, BO
     }
 }
 
-static void BXGateViewTree(UIView *v, BOOL globalOn, BOOL pancakeOn, BOOL leftOn, NSInteger depth) {
-    if (!v || depth > 6) return;
+static void BXGateViewTree(UIView *v, BOOL globalOn, BOOL pancakeOn, BOOL leftOn,
+                           NSInteger depth, NSInteger *budget) {
+    if (!v || depth > 6 || *budget <= 0) return;
     for (UIGestureRecognizer *g in v.gestureRecognizers) {
+        *budget -= 1;
         BXOwner owner = BXTaggedOwner(g);
         if (!owner || owner == BXOwnerStock) continue;
         BOOL on = BXOwnerEnabledValue(owner, globalOn, pancakeOn, leftOn);
         if (g.enabled != on) g.enabled = on;
     }
-    for (UIView *sub in v.subviews)
-        BXGateViewTree(sub, globalOn, pancakeOn, leftOn, depth + 1);
+    for (UIView *sub in v.subviews) {
+        *budget -= 1;
+        if (*budget <= 0) return;
+        BXGateViewTree(sub, globalOn, pancakeOn, leftOn, depth + 1, budget);
+    }
 }
 
 static void BXApplyMasterSwitch(void) {
@@ -1124,6 +1129,7 @@ static void BXApplyMasterSwitch(void) {
     BOOL leftOn = sBXProviderRules ? [sBXProviderRules[@"lpEnabled"] boolValue]
                                    : BXReadBool(@"com.colorblack.bottomx", @"LeftPanEnabled", YES);
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSInteger budget = 3000;
         for (UIGestureRecognizer *g in w.gestureRecognizers) {
             NSInteger kind = BXPanOwnerKind(g);
             BOOL on = g.enabled;
@@ -1133,7 +1139,7 @@ static void BXApplyMasterSwitch(void) {
             if (kind && g.enabled != on) g.enabled = on;
         }
         /* leftPan 的识别器挂在普通子视图上，窗口层扫不到，需要下钻。 */
-        BXGateViewTree(w, globalOn, pancakeOn, leftOn, 0);
+        BXGateViewTree(w, globalOn, pancakeOn, leftOn, 0, &budget);
     }
 }
 
