@@ -13,21 +13,27 @@
 
 static NSString *const kGBPrefsChangedNotification = @"com.ps.globalback/prefsChanged";
 
-@implementation GBRootListController {
-    NSArray *_gbSpecifiers;
+@implementation GBRootListController
+
+/// PSListController 的表格数据源读的是它自己的 _specifiers ivar，而不是 -specifiers 的返回值，
+/// 所以必须走 setSpecifiers: 写回去；只 return 新数组会得到「有导航栏、零行」的空白页面。
+- (void)gb_loadSpecifiersIfNeeded {
+    if ([[super specifiers] count] == 0) {
+        NSArray *loaded = [self loadSpecifiersFromPlistName:@"Root" target:self];
+        if ([loaded count] > 0) {
+            [self setSpecifiers:loaded];
+        }
+    }
 }
 
-/// 标准 PreferenceBundles 写法：首次需要时从 bundle 内的 Root.plist 装载 specifier。
-/// 放在 -specifiers 里而不是 viewDidLoad 里兜底，避免表格已经建好才塞数据。
 - (NSArray *)specifiers {
-    if (!_gbSpecifiers) {
-        _gbSpecifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
-    }
-    return _gbSpecifiers;
+    [self gb_loadSpecifiersIfNeeded];
+    return [super specifiers];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self gb_loadSpecifiersIfNeeded];
     self.title = @"全局返回";
 }
 
@@ -51,7 +57,7 @@ static NSString *const kGBPrefsChangedNotification = @"com.ps.globalback/prefsCh
 
 #pragma mark - 黑名单入口
 
-- (void)showAppList:(PSSpecifier *)specifier {
+- (void)showAppList:(id)sender {
     GBAppListController *controller = [[GBAppListController alloc] initWithStyle:UITableViewStyleGrouped];
     controller.title = @"应用黑名单";
     [self.navigationController pushViewController:controller animated:YES];

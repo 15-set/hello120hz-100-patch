@@ -1,6 +1,6 @@
 Package: com.ps.globalback
 Name: 全局返回
-Version: 1.1.0
+Version: 1.1.1
 Architecture: iphoneos-arm64
 Description: 在屏幕任意位置从左向右滑动，返回上一级（调用系统原生 pop，不修改导航栈）
  一次手势只返回一级；已在最顶层时手势直接失效，不会回桌面。
@@ -9,6 +9,8 @@ Description: 在屏幕任意位置从左向右滑动，返回上一级（调用�
  v1.1.0：二进制改为 arm64 + arm64e 双切片（修复设置面板「不兼容架构」加载失败）；
  设置面板不再依赖 CepheiPrefs；默认覆盖 Safari 等系统自带 App，可单独关闭；
  开关与黑名单改动即时生效，不再依赖重开 App。
+ v1.1.1：修好设置面板打开后一片空白（旧 plist 用的是 iOS 15 不认的 items/cell 写法，
+ 且 specifier 没写回框架自己的列表）；黑名单列表改由 LaunchServices 枚举，系统 App 分组更准。
 Maintainer: ps
 Author: ps
 Section: Tweaks

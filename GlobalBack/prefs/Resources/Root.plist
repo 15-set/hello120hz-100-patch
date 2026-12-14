@@ -1,113 +1,128 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  iOS 15.3.1 的 -[PSListController loadSpecifiersFromPlistName:target:] 只认
+  顶层 PreferenceSpecifiers + 首字母大写的 CellType/Title/Label/Key/DefaultValue/Defaults，
+  新版 iOS 17 的 items/cell/label 写法在这里会被当成空数组，页面直接一片空白。
+-->
 <plist version="1.0">
 <dict>
-	<key>items</key>
+	<key>title</key>
+	<string>全局返回</string>
+	<key>PreferenceSpecifiers</key>
 	<array>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
+			<key>Label</key>
 			<string>全局返回</string>
-			<key>footerText</key>
+			<key>Title</key>
+			<string>全局返回</string>
+			<key>FooterText</key>
 			<string>在屏幕任意位置从左向右滑动即可返回上一级；一次手势只返回一级，已在最顶层时不会做任何操作。列表上下滚动不会被误判为返回。</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
+			<key>Title</key>
 			<string>启用全局返回</string>
-			<key>key</key>
+			<key>Key</key>
 			<string>Enabled</string>
-			<key>defaults</key>
+			<key>Defaults</key>
 			<string>com.ps.globalback</string>
-			<key>default</key>
+			<key>DefaultValue</key>
 			<true/>
 			<key>PostNotification</key>
 			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
+			<key>Label</key>
 			<string>生效范围</string>
-			<key>footerText</key>
+			<key>Title</key>
+			<string>生效范围</string>
+			<key>FooterText</key>
 			<string>打开后，Safari、邮件、备忘录等系统自带 App 内也响应；关闭后只在第三方 App 内生效。桌面和「设置」本体始终不注入。改完立即生效，不需要重开 App。</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
+			<key>Title</key>
 			<string>系统 App 也生效</string>
-			<key>key</key>
+			<key>Key</key>
 			<string>IncludeSystemApps</string>
-			<key>defaults</key>
+			<key>Defaults</key>
 			<string>com.ps.globalback</string>
-			<key>default</key>
+			<key>DefaultValue</key>
 			<true/>
 			<key>PostNotification</key>
 			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
+			<key>Label</key>
 			<string>手势参数</string>
-			<key>footerText</key>
+			<key>Title</key>
+			<string>手势参数</string>
+			<key>FooterText</key>
 			<string>动画速度：1.0 为系统原生速度，向左更慢（最慢 0.8 秒），向右更快（接近瞬发）。灵敏度：1.0 为原生手感，向左滑动更短距离即可返回，向右需要滑得更远（拉满后轻轻一划不会触发）。</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSSliderCell</string>
-			<key>label</key>
+			<key>Title</key>
 			<string>动画速度</string>
-			<key>key</key>
+			<key>Key</key>
 			<string>AnimationSpeed</string>
-			<key>defaults</key>
+			<key>Defaults</key>
 			<string>com.ps.globalback</string>
-			<key>default</key>
+			<key>DefaultValue</key>
 			<real>1.0</real>
-			<key>minValue</key>
+			<key>MinValue</key>
 			<real>0.0</real>
-			<key>maxValue</key>
+			<key>MaxValue</key>
 			<real>2.0</real>
-			<key>showValue</key>
+			<key>ShowValue</key>
 			<true/>
 			<key>PostNotification</key>
 			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSSliderCell</string>
-			<key>label</key>
+			<key>Title</key>
 			<string>触发灵敏度</string>
-			<key>key</key>
+			<key>Key</key>
 			<string>Sensitivity</string>
-			<key>defaults</key>
+			<key>Defaults</key>
 			<string>com.ps.globalback</string>
-			<key>default</key>
+			<key>DefaultValue</key>
 			<real>1.0</real>
-			<key>minValue</key>
+			<key>MinValue</key>
 			<real>0.3</real>
-			<key>maxValue</key>
+			<key>MaxValue</key>
 			<real>3.0</real>
-			<key>showValue</key>
+			<key>ShowValue</key>
 			<true/>
 			<key>PostNotification</key>
 			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
-			<key>cell</key>
+			<key>CellType</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
+			<key>Label</key>
 			<string>应用黑名单</string>
-			<key>footerText</key>
+			<key>Title</key>
+			<string>应用黑名单</string>
+			<key>FooterText</key>
 			<string>打开某个 App 的开关后，该 App 内不再响应全局返回手势。修改会立即生效，不需要注销或重启应用。</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>label</key>
+			<key>CellType</key>
+			<string>PSButtonCell</string>
+			<key>Title</key>
 			<string>应用黑名单</string>
 			<key>action</key>
 			<string>showAppList:</string>

@@ -8,10 +8,19 @@
 
 #import "GBAppListController.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 static NSString *const kGBPrefsDomain = @"com.ps.globalback";
 static NSString *const kGBPrefsChangedNotification = @"com.ps.globalback/prefsChanged";
 static NSString *const kGBDisabledAppsKey = @"DisabledApps";
+
+/// 这些进程根本没被注入，列出来只会让人以为黑名单失效。
+static BOOL GBIsNeverInjectedIdentifier(NSString *identifier) {
+    return [identifier isEqualToString:@"com.apple.springboard"] ||
+           [identifier isEqualToString:@"com.apple.Preferences"] ||
+           [identifier isEqualToString:@"com.apple.Brigbys"];
+}
 
 typedef NS_ENUM(NSInteger, GBAppSection) {
     GBAppSectionThirdParty = 0,
@@ -109,37 +118,97 @@ static NSArray<NSDictionary *> *GBSortedByName(NSMutableArray<NSDictionary *> *a
     return apps;
 }
 
-/// 第三方 App：越狱安装目录 + App Store / TrollStore 容器目录。
-static NSArray<NSDictionary *> *GBEnumerateThirdPartyApps(void) {
-    NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+#pragma mark - LaunchServices 来源
 
-    GBScanDirectory(@"/var/jb/Applications", NO, result, seen);
-    GBScanDirectory(@"/var/containers/Bundle/Application", YES, result, seen);
-    GBScanDirectory(@"/private/var/containers/Bundle/Application", YES, result, seen);
-
-    return GBSortedByName(result);
+/// 无参调用并返回对象；私有类一律按 respondsToSelector 探测，缺方法就返回 nil。
+static id GBInvoke0(id target, NSString *selectorName) {
+    if (!target) {
+        return nil;
+    }
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![target respondsToSelector:selector]) {
+        return nil;
+    }
+    return ((id (*)(id, SEL))objc_msgSend)(target, selector);
 }
 
-/// 系统自带 App：iOS 15 上一部分在 /Applications，一部分在 /System/Applications。
-static NSArray<NSDictionary *> *GBEnumerateSystemApps(void) {
-    NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+static NSString *GBInvokeString(id target, NSString *selectorName) {
+    id value = GBInvoke0(target, selectorName);
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
 
-    GBScanDirectory(@"/Applications", NO, result, seen);
-    GBScanDirectory(@"/System/Applications", NO, result, seen);
-
-    // 「设置」本体不会被注入，列出来只会误导。
-    NSMutableArray *filtered = [result mutableCopy];
-    for (NSDictionary *app in result) {
-        NSString *identifier = app[@"identifier"];
-        if ([identifier isEqualToString:@"com.apple.Preferences"] ||
-            [identifier isEqualToString:@"com.apple.Brigbys"]) {
-            [filtered removeObject:app];
-        }
+/// 首选 LaunchServices：它不受 Preferences 沙盒能否读别人容器目录的影响，
+/// 而且直接给出 applicationType，能准确区分第三方和系统自带。
+static NSUInteger GBSplitAppsViaLaunchServices(NSMutableArray<NSDictionary *> *thirdParty,
+                                              NSMutableArray<NSDictionary *> *system,
+                                              NSMutableSet<NSString *> *seen) {
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    id workspace = GBInvoke0((id)workspaceClass, @"defaultWorkspace");
+    NSArray *proxies = GBInvoke0(workspace, @"allApplications");
+    if (![proxies isKindOfClass:[NSArray class]]) {
+        return 0;
     }
 
-    return GBSortedByName(filtered);
+    for (id proxy in proxies) {
+        NSString *identifier = GBInvokeString(proxy, @"bundleIdentifier");
+        if (identifier.length == 0 || [seen containsObject:identifier] ||
+            GBIsNeverInjectedIdentifier(identifier)) {
+            continue;
+        }
+
+        NSString *name = nil;
+        for (NSString *selectorName in @[ @"displayName", @"localizedName", @"itemName" ]) {
+            name = GBInvokeString(proxy, selectorName);
+            if (name.length > 0) {
+                break;
+            }
+        }
+        if (name.length == 0) {
+            name = GBDescribeApp(GBInvokeString(proxy, @"path"))[@"name"];
+        }
+        if (name.length == 0) {
+            name = identifier;
+        }
+
+        NSMutableArray<NSDictionary *> *bucket =
+            [GBInvokeString(proxy, @"applicationType") isEqualToString:@"System"] ? system : thirdParty;
+        [seen addObject:identifier];
+        [bucket addObject:@{ @"name": name, @"identifier": identifier }];
+    }
+
+    return thirdParty.count + system.count;
+}
+
+/// 兜底：直接扫安装目录（LaunchServices 拿不到时用）。
+static void GBSplitAppsViaDirectories(NSMutableArray<NSDictionary *> *thirdParty,
+                                      NSMutableArray<NSDictionary *> *system,
+                                      NSMutableSet<NSString *> *seen) {
+    GBScanDirectory(@"/var/jb/Applications", NO, thirdParty, seen);
+    GBScanDirectory(@"/var/containers/Bundle/Application", YES, thirdParty, seen);
+    GBScanDirectory(@"/private/var/containers/Bundle/Application", YES, thirdParty, seen);
+    GBScanDirectory(@"/Applications", NO, system, seen);
+    GBScanDirectory(@"/System/Applications", NO, system, seen);
+
+    for (NSMutableArray<NSDictionary *> *list in @[ thirdParty, system ]) {
+        for (NSDictionary *app in [list copy]) {
+            if (GBIsNeverInjectedIdentifier(app[@"identifier"])) {
+                [list removeObject:app];
+            }
+        }
+    }
+}
+
+static void GBSplitApps(NSArray<NSDictionary *> **thirdPartyOut, NSArray<NSDictionary *> **systemOut) {
+    NSMutableArray<NSDictionary *> *thirdParty = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *system = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+    if (GBSplitAppsViaLaunchServices(thirdParty, system, seen) == 0) {
+        GBSplitAppsViaDirectories(thirdParty, system, seen);
+    }
+
+    *thirdPartyOut = GBSortedByName(thirdParty);
+    *systemOut = GBSortedByName(system);
 }
 
 #pragma mark - 偏好读写
@@ -182,6 +251,9 @@ static void GBWriteDisabledApps(NSArray<NSString *> *disabled) {
 - (void)viewDidLoad {
     [super viewDidLoad];
 
+    if (self.title.length == 0) {
+        self.title = @"应用黑名单";
+    }
     self.tableView.rowHeight = 56.0;
     self.disabledIdentifiers = [NSSet setWithArray:GBReadDisabledApps()];
 
@@ -193,8 +265,9 @@ static void GBWriteDisabledApps(NSArray<NSString *> *disabled) {
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<NSDictionary *> *thirdParty = GBEnumerateThirdPartyApps();
-        NSArray<NSDictionary *> *system = GBEnumerateSystemApps();
+        NSArray<NSDictionary *> *thirdParty = nil;
+        NSArray<NSDictionary *> *system = nil;
+        GBSplitApps(&thirdParty, &system);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) {

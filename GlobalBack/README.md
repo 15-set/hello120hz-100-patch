@@ -12,6 +12,21 @@ iOS 15.3.1（Rootless，`/var/jb`）可用的整页右滑返回插件。
 - 滑杆、开关、分段控件、横向翻页容器不会被抢占。
 - 动画速度、触发灵敏度可调；应用黑名单可勾选；系统 App 可单独开关，全部**即时生效，无需 respring**。
 
+## v1.1.1 变更（设置面板空白）
+
+- `prefs/Resources/Root.plist` 原先是 `items` + `cell`/`label`/`key` 的旧（iOS ≤8 风格）schema，
+  iOS 15.3.1 的 `loadSpecifiersFromPlistName:` 不认，返回空数组 → 面板只剩导航栏、正文全白。
+  现改为 `PreferenceSpecifiers` + `CellType`/`Title`/`Label`/`Key`/`DefaultValue`/`Defaults`/
+  `MinValue`/`MaxValue`/`ShowValue`/`FooterText`。
+- `GBRootListController` 的 `-specifiers` 之前只 `return` 自建数组，而 PSListController 的表格数据源
+  读的是它自己的 `_specifiers` ivar，因此必须 `setSpecifiers:` 写回；现在统一走 gb_loadSpecifiersIfNeeded，
+  在 `-specifiers` 和 `-viewDidLoad` 两处都会补齐。
+- 黑名单入口改用 `PSButtonCell` + `action`（PSButtonCell 必定派发 action，也不会被框架当成
+  detail 控制器自己 push），跳转目标仍是本插件自己 push 的 `GBAppListController`。
+- `GBAppListController` 优先用 `LSApplicationWorkspace -allApplications` 枚举并按
+  `applicationType` 分「已安装应用 / 系统 App」两组（Preferences 在沙盒里未必能读别人的容器目录），
+  目录扫描只作为拿不到 LaunchServices 时的兜底。
+
 ## v1.1.0 变更
 
 - **二进制改为 arm64 + arm64e 双切片**。rootless iOS 15 的「设置」进程是 arm64e，
