@@ -19,7 +19,7 @@ jobs:
           brew install ldid-procursus 2>/dev/null || brew install ldid
           git clone --recursive --depth 1 https://github.com/theos/theos "$HOME/theos"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-          ls "$THEOS/makefiles"
+          ls "$HOME/theos/makefiles"
 
       - name: 编译
         run: |
