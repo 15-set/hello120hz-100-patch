@@ -12,19 +12,20 @@ iOS 15.3.1（Rootless，`/var/jb`）可用的整页右滑返回插件。
 - 滑杆、开关、分段控件、横向翻页容器不会被抢占。
 - 动画速度、触发灵敏度可调；应用黑名单可勾选；系统 App 可单独开关，全部**即时生效，无需 respring**。
 
-## v1.1.1 变更（设置面板空白）
+## v1.1.1 变更（设置面板打开后一片空白）
 
-- `prefs/Resources/Root.plist` 原先是 `items` + `cell`/`label`/`key` 的旧（iOS ≤8 风格）schema，
-  iOS 15.3.1 的 `loadSpecifiersFromPlistName:` 不认，返回空数组 → 面板只剩导航栏、正文全白。
-  现改为 `PreferenceSpecifiers` + `CellType`/`Title`/`Label`/`Key`/`DefaultValue`/`Defaults`/
-  `MinValue`/`MaxValue`/`ShowValue`/`FooterText`。
-- `GBRootListController` 的 `-specifiers` 之前只 `return` 自建数组，而 PSListController 的表格数据源
-  读的是它自己的 `_specifiers` ivar，因此必须 `setSpecifiers:` 写回；现在统一走 gb_loadSpecifiersIfNeeded，
-  在 `-specifiers` 和 `-viewDidLoad` 两处都会补齐。
-- 黑名单入口改用 `PSButtonCell` + `action`（PSButtonCell 必定派发 action，也不会被框架当成
-  detail 控制器自己 push），跳转目标仍是本插件自己 push 的 `GBAppListController`。
+- 真因：`PSListController` 的表格数据源读的是它自己的 `NSMutableArray *_specifiers` ivar
+  （见 `$THEOS/vendor/include/Preferences/PSListController.h`），旧代码把装载结果存进自定义的
+  `_gbSpecifiers` 再 `return`，框架那份 ivar 始终是 nil → 导航栏正常、正文零行、不崩。
+  现在 `-specifiers` 直接装载并写回 `_specifiers`，`viewDidLoad` 里再提前调用一次。
+- `Root.plist` 保持越狱 PreferenceBundle 的 `items` + 小写 `cell`/`label`/`key`/`defaults`/`default`
+  写法（Apple 自带的 `/System/Library/PreferenceBundles/*.bundle` 与 CirDock、Mousai 同格式），
+  不是 App 内 Settings.bundle 的 `PreferenceSpecifiers` + `CellType`。本次新增：生效范围开关、
+  动画速度、触发灵敏度，每项都带 `PostNotification`。
+- 黑名单入口用 `PSButtonCell` + `action`：PSButtonCell 必定派发 action，也不会被框架当成
+  detail 控制器自己 push，跳转目标仍是本插件 push 的 `GBAppListController`。
 - `GBAppListController` 优先用 `LSApplicationWorkspace -allApplications` 枚举并按
-  `applicationType` 分「已安装应用 / 系统 App」两组（Preferences 在沙盒里未必能读别人的容器目录），
+  `applicationType` 分「已安装应用 / 系统 App」两组（Preferences 在沙盒里未必读得到别人的容器目录），
   目录扫描只作为拿不到 LaunchServices 时的兜底。
 
 ## v1.1.0 变更

@@ -27,11 +27,13 @@
 @property (nonatomic, readonly) id identifier;
 @end
 
-@interface PSListController : UIViewController
-- (NSArray *)specifiers;
-- (void)setSpecifiers:(NSArray *)specifiers;
+@interface PSListController : UIViewController {
+    NSMutableArray *_specifiers;
+}
+- (NSMutableArray *)specifiers;
+- (void)setSpecifiers:(NSMutableArray *)specifiers;
 - (void)reloadSpecifiers;
-- (NSArray *)loadSpecifiersFromPlistName:(NSString *)name target:(id)target;
+- (NSMutableArray *)loadSpecifiersFromPlistName:(NSString *)name target:(PSListController *)target;
 - (id)readPreferenceValue:(PSSpecifier *)specifier;
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier;
 @end

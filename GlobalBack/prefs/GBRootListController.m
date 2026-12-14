@@ -15,25 +15,19 @@ static NSString *const kGBPrefsChangedNotification = @"com.ps.globalback/prefsCh
 
 @implementation GBRootListController
 
-/// PSListController 的表格数据源读的是它自己的 _specifiers ivar，而不是 -specifiers 的返回值，
-/// 所以必须走 setSpecifiers: 写回去；只 return 新数组会得到「有导航栏、零行」的空白页面。
-- (void)gb_loadSpecifiersIfNeeded {
-    if ([[super specifiers] count] == 0) {
-        NSArray *loaded = [self loadSpecifiersFromPlistName:@"Root" target:self];
-        if ([loaded count] > 0) {
-            [self setSpecifiers:loaded];
-        }
+/// PSListController 的表格数据源读的是它自己的 _specifiers ivar（NSMutableArray*），
+/// 只 override -specifiers 返回一个新数组而不写回 ivar，得到的就是「有导航栏、零行」的空白页面。
+- (NSMutableArray *)specifiers {
+    if (!_specifiers) {
+        _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
     }
-}
-
-- (NSArray *)specifiers {
-    [self gb_loadSpecifiersIfNeeded];
-    return [super specifiers];
+    return _specifiers;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    [self gb_loadSpecifiersIfNeeded];
+    // 早于数据源第一次取数就把行灌好，避免首帧空白。
+    [self specifiers];
     self.title = @"全局返回";
 }
 
