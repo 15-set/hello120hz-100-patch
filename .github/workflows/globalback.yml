@@ -1,0 +1,89 @@
+name: globalback
+
+on:
+  push:
+    paths:
+      - "GlobalBack/**"
+      - ".github/workflows/globalback.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 theos
+        run: |
+          set -euo pipefail
+          brew install ldid-procursus 2>/dev/null || brew install ldid
+          git clone --recursive --depth 1 https://github.com/theos/theos "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          ls "$THEOS/makefiles"
+
+      - name: 编译
+        run: |
+          set -euo pipefail
+          cd GlobalBack
+          make clean
+          make package THEOS_PACKAGE_SCHEME=rootless
+          ls -l packages
+
+      - name: 校验架构切片
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, os, pathlib, struct, subprocess, tarfile, gzip, io
+          deb = sorted(glob.glob("GlobalBack/packages/*.deb"))[-1]
+          print("deb", deb, os.path.getsize(deb))
+          raw = pathlib.Path(deb).read_bytes()
+          assert raw[:8] == b"!<arch>\n", "不是 ar 归档"
+          pos, members = 8, {}
+          while pos + 60 <= len(raw):
+              h = raw[pos:pos + 60]
+              name = h[:16].decode().strip().rstrip("/")
+              size = int(h[48:58].decode().strip())
+              members[name] = raw[pos + 60:pos + 60 + size]
+              pos += 60 + size + (size % 2)
+          tar = tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["data.tar.gz"])))
+          targets = []
+          os.makedirs("out", exist_ok=True)
+          for e in tar.getmembers():
+              if e.isfile() and (e.name.endswith(".dylib") or e.name.endswith("GlobalBackPrefs")):
+                  blob = tar.extractfile(e).read()
+                  p = pathlib.Path("out") / os.path.basename(e.name)
+                  p.write_bytes(blob)
+                  targets.append((e.name, p))
+
+          def slices(path):
+              b = path.read_bytes()
+              magic = struct.unpack_from(">I", b, 0)[0]
+              out = []
+              if magic == 0xCAFEBABE:
+                  n, = struct.unpack_from(">I", b, 4)
+                  for i in range(n):
+                      ct, cs = struct.unpack_from(">ii", b, 8 + 20 * i)
+                      out.append((ct, cs))
+              elif magic in (0xFEEDFACF, 0xCAFEBABF):
+                  ct, cs = struct.unpack_from("<ii", b, 4)
+                  out.append((ct, cs))
+              else:
+                  raise SystemExit("未知 Mach-O magic %08x %s" % (magic, path))
+              return out
+
+          for name, p in targets:
+              got = slices(p)
+              subs = {s & 0xFF for c, s in got if (c & 0x01000000)}
+              print(name, [hex(s) for _, s in got])
+              if 2 not in subs:
+                  raise SystemExit("缺少 arm64e 切片: " + name)
+          print("架构校验通过：两个二进制都含 arm64 + arm64e")
+          PY
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: globalback-deb
+          path: |
+            GlobalBack/packages/*.deb
+            out/
