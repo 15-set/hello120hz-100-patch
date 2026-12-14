@@ -16,8 +16,9 @@ jobs:
       - name: 准备 theos
         run: |
           set -euo pipefail
-          # ldid 走 bottle，省掉 ldid-procursus 从源码编 openssl 等依赖的 ~8 分钟
-          brew install ldid 2>/dev/null || brew install ldid-procursus 2>/dev/null || brew install ldid
+          # 保持已验证过的安装顺序：ldid（procursus 版）在 macos-15-intel 上约 8 分钟，
+          # 先装 bottle 版 ldid 会让这一步挂住超过 30 分钟，不要再调换顺序。
+          brew install ldid-procursus 2>/dev/null || brew install ldid
           command -v ldid
           brew install zstd
           git clone --recursive --depth 1 https://github.com/theos/theos "$HOME/theos"
