@@ -17,6 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           brew install ldid-procursus 2>/dev/null || brew install ldid
+          brew install zstd
           git clone --recursive --depth 1 https://github.com/theos/theos "$HOME/theos"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           ls "$HOME/theos/makefiles"
@@ -26,58 +27,191 @@ jobs:
           set -euo pipefail
           cd GlobalBack
           make clean
-          make package THEOS_PACKAGE_SCHEME=rootless
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           ls -l packages
 
-      - name: 校验架构切片
+      - name: 校验并重打包
         run: |
           set -euo pipefail
+          mkdir -p GlobalBack/dist
           python3 - <<'PY'
-          import glob, os, pathlib, struct, subprocess, tarfile, gzip, io
-          deb = sorted(glob.glob("GlobalBack/packages/*.deb"))[-1]
-          print("deb", deb, os.path.getsize(deb))
-          raw = pathlib.Path(deb).read_bytes()
+          import bz2, glob, gzip, io, lzma, os, pathlib, struct, subprocess, sys, tarfile
+
+          src = sorted(glob.glob("GlobalBack/packages/*.deb"))[-1]
+          raw = pathlib.Path(src).read_bytes()
+          print("deb", src, len(raw))
           assert raw[:8] == b"!<arch>\n", "不是 ar 归档"
-          pos, members = 8, {}
+
+          pos, members, order = 8, {}, []
           while pos + 60 <= len(raw):
               h = raw[pos:pos + 60]
               name = h[:16].decode().strip().rstrip("/")
               size = int(h[48:58].decode().strip())
               members[name] = raw[pos + 60:pos + 60 + size]
+              order.append(name)
               pos += 60 + size + (size % 2)
-          tar = tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["data.tar.gz"])))
+          print("ar members", [(n, len(members[n])) for n in order])
+
+          def decompress(blob):
+              if blob[:2] == b"\x1f\x8b":
+                  return gzip.decompress(blob)
+              if blob[:6] == b"\xfd7zXZ\x00":
+                  return lzma.decompress(blob, format=lzma.FORMAT_XZ)
+              if blob[:3] == b"BZh":
+                  return bz2.decompress(blob)
+              if blob[:4] == b"\x28\xb5\x2f\xfd":
+                  out = subprocess.run(["zstd", "-d", "-c"], input=blob, capture_output=True, check=True)
+                  return out.stdout
+              if blob[257:262] == b"ustar":
+                  return blob
+              raise SystemExit("未知的 data/control 压缩格式 " + blob[:6].hex())
+
+          def find(*suffixes):
+              for n in order:
+                  if n in (".", ""):
+                      continue
+                  if n.endswith(suffixes):
+                      return n
+              raise SystemExit("deb 里缺少 " + "/".join(suffixes))
+
+          control_name = find("control.tar.gz", "control.tar.xz", "control.tar.zst", "control.tar.bz2", "control.tar")
+          data_name = find("data.tar.gz", "data.tar.xz", "data.tar.zst", "data.tar.bz2", "data.tar")
+          control_tar = tarfile.open(fileobj=io.BytesIO(decompress(members[control_name])))
+          data_tar = tarfile.open(fileobj=io.BytesIO(decompress(members[data_name])))
+          print("control:", control_tar.getnames())
+
           targets = []
-          os.makedirs("out", exist_ok=True)
-          for e in tar.getmembers():
-              if e.isfile() and (e.name.endswith(".dylib") or e.name.endswith("GlobalBackPrefs")):
-                  blob = tar.extractfile(e).read()
-                  p = pathlib.Path("out") / os.path.basename(e.name)
+          pathlib.Path("out").mkdir(exist_ok=True)
+          payload = {}
+          for m in data_tar.getmembers():
+              if not m.isfile():
+                  continue
+              blob = data_tar.extractfile(m).read()
+              payload[m.name] = (m, blob)
+              if m.name.endswith(".dylib") or os.path.basename(m.name) == "GlobalBackPrefs":
+                  p = pathlib.Path("out") / os.path.basename(m.name)
                   p.write_bytes(blob)
-                  targets.append((e.name, p))
+                  targets.append((m.name, p))
 
           def slices(path):
               b = path.read_bytes()
-              magic = struct.unpack_from(">I", b, 0)[0]
+              head = b[:4]
               out = []
-              if magic == 0xCAFEBABE:
-                  n, = struct.unpack_from(">I", b, 4)
+              if head in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+                  be = head == b"\xca\xfe\xba\xbe"
+                  n, = struct.unpack_from(">I" if be else "<I", b, 4)
                   for i in range(n):
-                      ct, cs = struct.unpack_from(">ii", b, 8 + 20 * i)
+                      ct, cs = struct.unpack_from(">ii" if be else "<ii", b, 8 + 20 * i)
                       out.append((ct, cs))
-              elif magic in (0xFEEDFACF, 0xCAFEBABF):
-                  ct, cs = struct.unpack_from("<ii", b, 4)
+              elif head in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+                  be = head == b"\xfe\xed\xfa\xcf"
+                  ct, cs = struct.unpack_from(">ii" if be else "<ii", b, 4)
                   out.append((ct, cs))
               else:
-                  raise SystemExit("未知 Mach-O magic %08x %s" % (magic, path))
+                  raise SystemExit("未知 Mach-O magic %s %s" % (head.hex(), path))
               return out
 
+          assert len(targets) >= 2, "deb 里没同时找到 dylib 和 GlobalBackPrefs: %s" % [t[0] for t in targets]
           for name, p in targets:
               got = slices(p)
               subs = {s & 0xFF for c, s in got if (c & 0x01000000)}
-              print(name, [hex(s) for _, s in got])
+              print(name, [(hex(c & 0x00FFFFFF), s & 0xFF) for c, s in got])
               if 2 not in subs:
                   raise SystemExit("缺少 arm64e 切片: " + name)
+              if 0 not in subs:
+                  raise SystemExit("缺少 arm64 切片: " + name)
           print("架构校验通过：两个二进制都含 arm64 + arm64e")
+
+          ctrl = control_tar.extractfile("./control") if "./control" in control_tar.getnames() else None
+          text = (ctrl or control_tar.extractfile("control")).read().decode("utf-8", "replace")
+          if "ws.hbang.common" in text:
+              raise SystemExit("control 里仍然依赖 Cephei（ws.hbang.common）")
+          print(text)
+
+          # 重打包成 control.tar.gz + data.tar.gz：部分越狱商店对 zstd/xz 支持不一致，
+          # gzip 是最保险的 deb 布局。
+          def ar_entry(name, blob):
+              hdr = "%-16s%-12d%-6d%-6d%-8o%-10d`\n" % (name + "/", 0, 0, 0, 0o644, len(blob))
+              assert len(hdr) == 60, repr(hdr)
+              pad = b"\n" if len(blob) % 2 else b""
+              return hdr.encode() + blob + pad
+
+          def detar(blob):
+              src = tarfile.open(fileobj=io.BytesIO(blob))
+              dst = io.BytesIO()
+              with tarfile.open(fileobj=dst, mode="w") as out:
+                  for m in src.getmembers():
+                      m.mtime = 0
+                      m.uid = m.gid = 0
+                      m.uname = m.gname = ""
+                      if m.isfile():
+                          out.addfile(m, io.BytesIO(src.extractfile(m).read()))
+                      else:
+                          out.addfile(m)
+              return dst.getvalue()
+
+          control_gz = gzip.compress(detar(members[control_name]), 9, mtime=0)
+          data_gz = gzip.compress(detar(members[data_name]), 9, mtime=0)
+          rebuilt = b"!<arch>\n" + ar_entry("debian-binary", b"2.0\n") + \
+              ar_entry("control.tar.gz", control_gz) + ar_entry("data.tar.gz", data_gz)
+
+          version = ""
+          for line in text.splitlines():
+              if line.startswith("Version:"):
+                  version = line.split(":", 1)[1].strip()
+          assert version, "control 里没有 Version"
+          out_deb = pathlib.Path("GlobalBack/dist") / ("com.ps.globalback_%s_iphoneos-arm64.deb" % version)
+          out_deb.write_bytes(rebuilt)
+          print("重打包", out_deb, len(rebuilt))
+          PY
+
+      - name: 复核重打包产物
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import gzip, io, os, pathlib, struct, tarfile
+
+          deb = sorted(pathlib.Path("GlobalBack/dist").glob("*.deb"))[-1]
+          raw = deb.read_bytes()
+          assert raw[:8] == b"!<arch>\n"
+          pos, members, order = 8, {}, []
+          while pos + 60 <= len(raw):
+              h = raw[pos:pos + 60]
+              name = h[:16].decode().strip().rstrip("/")
+              size = int(h[48:58].decode().strip())
+              members[name] = raw[pos + 60:pos + 60 + size]
+              order.append(name)
+              pos += 60 + size + (size % 2)
+          assert order == ["debian-binary", "control.tar.gz", "data.tar.gz"], order
+          assert members["debian-binary"] == b"2.0\n", members["debian-binary"]
+
+          data = tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["data.tar.gz"])))
+          files = [m.name for m in data.getmembers() if m.isfile()]
+          print("files", len(files))
+          for f in sorted(files):
+              print("  ", f)
+
+          def subs(blob):
+              head = blob[:4]
+              if head in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+                  be = head == b"\xca\xfe\xba\xbe"
+                  n, = struct.unpack_from(">I" if be else "<I", blob, 4)
+                  got = [struct.unpack_from(">ii" if be else "<ii", blob, 8 + 20 * i) for i in range(n)]
+              elif head in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+                  got = [struct.unpack_from("<ii", blob, 4)]
+              else:
+                  raise SystemExit("未知 Mach-O magic " + head.hex())
+              return {s & 0xFF for c, s in got if (c & 0x01000000)}
+
+          hit = 0
+          for m in data.getmembers():
+              if m.isfile() and (m.name.endswith(".dylib") or os.path.basename(m.name) == "GlobalBackPrefs"):
+                  s = subs(data.extractfile(m).read())
+                  print("arch", m.name, sorted(hex(x) for x in s))
+                  assert 0 in s and 2 in s, "缺 arm64/arm64e: " + m.name
+                  hit += 1
+          assert hit == 2, "只找到 %d 个二进制" % hit
+          print("OK", deb, len(raw))
           PY
 
       - name: 上传产物
@@ -85,5 +219,5 @@ jobs:
         with:
           name: globalback-deb
           path: |
-            GlobalBack/packages/*.deb
+            GlobalBack/dist/*.deb
             out/
