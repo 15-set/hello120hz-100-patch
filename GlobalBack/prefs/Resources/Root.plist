@@ -23,6 +23,30 @@
 			<string>com.ps.globalback</string>
 			<key>default</key>
 			<true/>
+			<key>PostNotification</key>
+			<string>com.ps.globalback/prefsChanged</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>生效范围</string>
+			<key>footerText</key>
+			<string>打开后，Safari、邮件、备忘录等系统自带 App 内也响应；关闭后只在第三方 App 内生效。桌面和「设置」本体始终不注入。改完立即生效，不需要重开 App。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>系统 App 也生效</string>
+			<key>key</key>
+			<string>IncludeSystemApps</string>
+			<key>defaults</key>
+			<string>com.ps.globalback</string>
+			<key>default</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -49,6 +73,8 @@
 			<real>2.0</real>
 			<key>showValue</key>
 			<true/>
+			<key>PostNotification</key>
+			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -67,6 +93,8 @@
 			<real>3.0</real>
 			<key>showValue</key>
 			<true/>
+			<key>PostNotification</key>
+			<string>com.ps.globalback/prefsChanged</string>
 		</dict>
 		<dict>
 			<key>cell</key>

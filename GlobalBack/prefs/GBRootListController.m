@@ -3,33 +3,32 @@
 //  GlobalBackPrefs
 //
 //  设置首页：
-//  - 总开关、动画速度、触发灵敏度保存在 com.ps.globalback
-//  - 任何一项改动都会发送 Darwin 通知，让所有已注入的 App 立即重新读取设置
+//  - 总开关、生效范围、动画速度、触发灵敏度保存在 com.ps.globalback
+//  - 任何一项改动都发送 Darwin 通知，让所有已注入的 App 立即重新读取设置
+//  - 不继承 CepheiPrefs 的 HBRootListController，纯 PSListController 即可
 //
 
 #import "GBRootListController.h"
 #import "GBAppListController.h"
 
-static NSString *const kGBPrefsDomain = @"com.ps.globalback";
 static NSString *const kGBPrefsChangedNotification = @"com.ps.globalback/prefsChanged";
 
-@implementation GBRootListController
+@implementation GBRootListController {
+    NSArray *_gbSpecifiers;
+}
 
-/// CepheiPrefs 用这个方法决定从 bundle 里的哪个 plist 读取 specifier。
-/// 没有 CepheiPrefs 时也不会被调用，下面的 viewDidLoad 里还有一层兜底。
-+ (NSString *)hb_specifierPlist {
-    return @"Root";
+/// 标准 PreferenceBundles 写法：首次需要时从 bundle 内的 Root.plist 装载 specifier。
+/// 放在 -specifiers 里而不是 viewDidLoad 里兜底，避免表格已经建好才塞数据。
+- (NSArray *)specifiers {
+    if (!_gbSpecifiers) {
+        _gbSpecifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
+    }
+    return _gbSpecifiers;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-
     self.title = @"全局返回";
-
-    // 兜底：如果 PreferenceLoader / CepheiPrefs 没有自动装载 Root.plist，这里手动装载。
-    if ([[self specifiers] count] == 0) {
-        [self setSpecifiers:[self loadSpecifiersFromPlistName:@"Root" target:self]];
-    }
 }
 
 #pragma mark - 设置热更新
@@ -43,6 +42,8 @@ static NSString *const kGBPrefsChangedNotification = @"com.ps.globalback/prefsCh
                                          true);
 }
 
+/// Root.plist 里每个可改项都写了 PostNotification，由框架负责广播；
+/// 这里再补一次，保证即使某类 cell 不触发框架广播，App 侧也会刷新。
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     [super setPreferenceValue:value specifier:specifier];
     [self gb_postPrefsChangedNotification];

@@ -5,5 +5,5 @@
 
 #import "GBCompat.h"
 
-@interface GBRootListController : HBRootListController
+@interface GBRootListController : PSListController
 @end

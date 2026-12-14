@@ -2,11 +2,14 @@
 //  GBCompat.h
 //  GlobalBackPrefs
 //
-//  最小化的 Preferences / CepheiPrefs 声明。
+//  最小化的 Preferences 声明。
 //
-//  在正常的 Theos + 已安装 SDK 头文件的环境里，会优先使用系统提供的头文件；
-//  当构建环境缺少这些私有头文件时，用下面的声明顶上。两者 ABI 一致，
-//  运行时都是同一个类。
+//  正常情况下 iOS SDK 里带 Preferences 的私有头文件（或 .tbd），直接用系统的；
+//  构建环境缺头文件时用下面的声明顶上。两者 ABI 一致，运行时都是同一个类，
+//  链接阶段由 -framework Preferences 提供符号。
+//
+//  本面板刻意不依赖 CepheiPrefs：少一个第三方运行时依赖，就少一种
+//  「面板载入失败 / 缺框架」的可能。
 //
 
 #ifndef GB_COMPAT_H
@@ -33,14 +36,6 @@
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier;
 @end
 
-#endif
-
-#if __has_include(<CepheiPrefs/HBRootListController.h>)
-#import <CepheiPrefs/HBRootListController.h>
-#else
-/// CepheiPrefs 的根控制器，实际继承 HBListController : PSListController。
-@interface HBRootListController : PSListController
-@end
 #endif
 
 #endif /* GB_COMPAT_H */

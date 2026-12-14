@@ -1,13 +1,16 @@
 Package: com.ps.globalback
 Name: 全局返回
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm64
 Description: 在屏幕任意位置从左向右滑动，返回上一级（调用系统原生 pop，不修改导航栈）
  一次手势只返回一级；已在最顶层时手势直接失效，不会回桌面。
  纵向滚动不会被误判为返回，滑杆/开关/横向翻页等控件不会被抢占。
  支持动画速度、触发灵敏度调节，以及按 App 的应用黑名单，全部即时生效，无需 respring。
+ v1.1.0：二进制改为 arm64 + arm64e 双切片（修复设置面板「不兼容架构」加载失败）；
+ 设置面板不再依赖 CepheiPrefs；默认覆盖 Safari 等系统自带 App，可单独关闭；
+ 开关与黑名单改动即时生效，不再依赖重开 App。
 Maintainer: ps
 Author: ps
 Section: Tweaks
-Depends: mobilesubstrate | ellekit, preferenceloader, ws.hbang.common (>= 1.14), firmware (>= 15.0)
+Depends: mobilesubstrate | ellekit, preferenceloader, firmware (>= 15.0)
 Tag: compatible_min::ios15.0

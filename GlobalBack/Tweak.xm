@@ -10,10 +10,11 @@
 //     -popViewControllerAnimated:，也就是系统「返回上一级」走的同一条代码路径。
 //  2. 每个 UINavigationController 只创建一个 UIPanGestureRecognizer（挂在
 //     navigationController.view 上，用关联对象保存，永不重建）。
-//  3. 灵敏度 / 动画速度 / 黑名单在每次手势开始时从 NSUserDefaults 读取；
-//     设置页改动后通过 Darwin 通知即时刷新，无需 respring。
+//  3. 灵敏度 / 动画速度 / 黑名单在每次手势开始时直接按域名从 cfprefsd 读取，
+//     设置页改动后通过 Darwin 通知即时刷新，无需 respring、也无需重开 App。
 //  4. 手势 delegate 只在「横向、向右、不在系统边缘返回区域、不在滚动中」时放行，
 //     纵向滚动直接失败，把触摸完整让给 UIScrollView。
+//  5. 系统自带 App 默认一起生效（可用开关关掉）；桌面与「设置」本体永不注入。
 //
 //  关于 substrate
 //  --------------
@@ -77,10 +78,61 @@ static const NSTimeInterval kGBNativeTransitionDuration = 0.35;
 static const CGFloat kGBDefaultSensitivity = 1.0;
 static const CGFloat kGBDefaultAnimationSpeed = 1.0;
 
+/// 当前进程是否为苹果自带 App（Safari / 邮件 / 备忘录…），受「系统 App 也生效」开关控制。
+static BOOL GBIsAppleSystemApp(void);
+
+#pragma mark - 偏好读取（跨进程即时）
+
+/// 直接走 cfprefsd 按域名读，不用 NSUserDefaults 实例缓存。
+/// 这样「设置进程写入 → App 进程立刻读到」不依赖通知是否送达，改开关无需重开 App。
+static id GBReadPref(NSString *key) {
+    if (key.length == 0) {
+        return nil;
+    }
+
+    CFPropertyListRef value = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
+                                                        (__bridge CFStringRef)kGBPrefsDomain);
+    if (value) {
+        return CFBridgingRelease(value);
+    }
+
+    // 兜底：cfprefsd 偶尔读不到（比如刚写完、或域被别的工具迁移过），直接读 plist 文件。
+    static NSArray<NSString *> *candidatePaths = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        candidatePaths = @[
+            [NSString stringWithFormat:@"/var/mobile/Library/Preferences/%@.plist", kGBPrefsDomain],
+            [NSString stringWithFormat:@"/var/jb/var/mobile/Library/Preferences/%@.plist", kGBPrefsDomain]
+        ];
+    });
+
+    for (NSString *path in candidatePaths) {
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+        id fileValue = [dict isKindOfClass:[NSDictionary class]] ? dict[key] : nil;
+        if (fileValue) {
+            return fileValue;
+        }
+    }
+
+    return nil;
+}
+
+static BOOL GBReadBool(NSString *key, BOOL fallback) {
+    id value = GBReadPref(key);
+    return value ? [value boolValue] : fallback;
+}
+
+static CGFloat GBReadNumber(NSString *key, CGFloat fallback) {
+    id value = GBReadPref(key);
+    return (value && [value isKindOfClass:[NSNumber class]]) ? (CGFloat)[value doubleValue] : fallback;
+}
+
 #pragma mark - 设置（跨进程热更新）
 
 @interface GBGlobalBackSettings : NSObject
 @property (nonatomic, assign) BOOL enabled;
+/// 系统自带 App（Safari / 邮件 / 备忘录…）是否也启用全局返回。关闭后只影响第三方 App。
+@property (nonatomic, assign) BOOL includeSystemApps;
 /// 0.3 ~ 3.0，1.0 为原生手感；越小越容易触发。
 @property (nonatomic, assign) CGFloat sensitivity;
 /// 0.0 ~ 2.0，1.0 为原生速度；越小越慢（最慢 0.8s），越大越快。
@@ -115,22 +167,18 @@ static const CGFloat kGBDefaultAnimationSpeed = 1.0;
 }
 
 - (void)reload {
-    // 使用独立的 suite，避免和宿主 App 自己的偏好混在一起。
-    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:kGBPrefsDomain];
+    // 全部走 cfprefsd，避免和宿主 App 的默认域混在一起，也避免实例缓存读到旧值。
+    self.enabled = GBReadBool(@"Enabled", YES);
+    self.includeSystemApps = GBReadBool(@"IncludeSystemApps", YES);
 
-    id enabledObject = [defaults objectForKey:@"Enabled"];
-    self.enabled = enabledObject ? [defaults boolForKey:@"Enabled"] : YES;
-
-    id sensitivityObject = [defaults objectForKey:@"Sensitivity"];
-    CGFloat sensitivity = sensitivityObject ? [defaults floatForKey:@"Sensitivity"] : kGBDefaultSensitivity;
+    CGFloat sensitivity = GBReadNumber(@"Sensitivity", kGBDefaultSensitivity);
     self.sensitivity = MIN(MAX(sensitivity, 0.3), 3.0);
 
-    id speedObject = [defaults objectForKey:@"AnimationSpeed"];
-    CGFloat speed = speedObject ? [defaults floatForKey:@"AnimationSpeed"] : kGBDefaultAnimationSpeed;
+    CGFloat speed = GBReadNumber(@"AnimationSpeed", kGBDefaultAnimationSpeed);
     self.animationSpeed = MIN(MAX(speed, 0.0), 2.0);
 
-    NSArray<NSString *> *disabled = [defaults arrayForKey:@"DisabledApps"];
-    self.disabledAppIdentifiers = [NSSet setWithArray:disabled ?: @[]];
+    id disabled = GBReadPref(@"DisabledApps");
+    self.disabledAppIdentifiers = [NSSet setWithArray:[disabled isKindOfClass:[NSArray class]] ? disabled : @[]];
 
     _lastReloadTime = CFAbsoluteTimeGetCurrent();
 }
@@ -161,8 +209,15 @@ static CGFloat GBAnimationDurationScale = 1.0;
 static NSUInteger GBAnimationOverrideGeneration = 0;
 
 /// 在缩放窗口内把动画时长按倍率缩放。
+///
+/// 缩放窗口是按「整 App 生效」来 hook 的，所以只碰导航转场量级的时长（0.20~0.60s，
+/// 系统 push/pop 约 0.35s）。否则一次返回后的几百毫秒里，App 自己的加载动画、
+/// 弹层动画也会被一起加减速，看起来像随机抽风。
 static inline NSTimeInterval GBScaleDuration(NSTimeInterval duration) {
     if (!GBAnimationOverrideActive || duration <= 0.0) {
+        return duration;
+    }
+    if (duration < 0.20 || duration > 0.60) {
         return duration;
     }
     return duration * GBAnimationDurationScale;
@@ -282,6 +337,11 @@ static CGFloat GBRequiredTranslationForSensitivity(CGFloat sensitivity) {
     [settings refreshIfStale];
 
     if (!settings.enabled) {
+        return NO;
+    }
+
+    // 关掉「系统 App 也生效」时，苹果自带 App 内不做任何事。
+    if (!settings.includeSystemApps && GBIsAppleSystemApp()) {
         return NO;
     }
 
@@ -520,7 +580,34 @@ static void GBInstallGlobalBackGestureIfNeeded(UINavigationController *navigatio
 
 #pragma mark - 进程过滤
 
-/// 默认不处理系统 App、SpringBoard 和扩展进程，不向它们安装任何钩子。
+/// 苹果自带 App：iOS 15 上部分自带 App 在 /Applications，部分在 /System/Applications。
+static BOOL GBIsAppleSystemApp(void) {
+    static NSInteger cached = -1;
+    if (cached < 0) {
+        NSString *bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
+        BOOL isSystemApp = [bundlePath hasPrefix:@"/Applications/"] ||
+                           [bundlePath hasPrefix:@"/private/Applications/"] ||
+                           [bundlePath hasPrefix:@"/System/Applications/"];
+        cached = isSystemApp ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+/// 这些宿主永远不装钩子：桌面（避免影响上滑/切换器）、设置面板本体（它自己就是导航栈，
+/// 再叠一层返回手势会让改完设置往回跳）。
+static NSSet<NSString *> *GBNeverInjectedIdentifiers(void) {
+    static NSSet<NSString *> *identifiers = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        identifiers = [NSSet setWithArray:@[
+            @"com.apple.springboard",
+            @"com.apple.Preferences"
+        ]];
+    });
+    return identifiers;
+}
+
+/// 除桌面、设置面板、App 扩展和无 UIApplication 的进程之外，其它 App 全部安装手势。
 static BOOL GBShouldInstallInThisProcess(void) {
     NSBundle *bundle = [NSBundle mainBundle];
     NSString *bundleIdentifier = bundle.bundleIdentifier;
@@ -528,7 +615,7 @@ static BOOL GBShouldInstallInThisProcess(void) {
         return NO;
     }
 
-    if ([bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
+    if ([GBNeverInjectedIdentifiers() containsObject:bundleIdentifier]) {
         return NO;
     }
 
@@ -537,12 +624,7 @@ static BOOL GBShouldInstallInThisProcess(void) {
         return NO;
     }
 
-    // 系统 App：/Applications/xxx.app、/System/...
-    if ([bundlePath hasPrefix:@"/System/"] || [bundlePath hasPrefix:@"/Applications/"]) {
-        return NO;
-    }
-
-    // 扩展进程不处理。
+    // 扩展进程（通知服务、键盘等）没有自己的导航栈，不处理。
     if ([bundlePath hasSuffix:@".appex"] || [bundlePath containsString:@"/AppExtensions/"]) {
         return NO;
     }
