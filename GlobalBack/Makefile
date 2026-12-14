@@ -32,6 +32,10 @@ GlobalBackPrefs_FILES := prefs/GBRootListController.m prefs/GBAppListController.
 GlobalBackPrefs_CFLAGS := -fobjc-arc -Iprefs
 GlobalBackPrefs_FRAMEWORKS := UIKit
 GlobalBackPrefs_EXTRA_FRAMEWORKS := Preferences
+# iOS SDK 的私有框架搜索路径里没有 Preferences 的 stub（theos 下的 SDK 会报
+# "ld: framework 'Preferences' not found"），所以自带一个只声明所需 ObjC 类符号的
+# .tbd，install-name 指向真机上的 /System/Library/PrivateFrameworks 路径。
+GlobalBackPrefs_LDFLAGS := -F$(THEOS_PROJECT_DIR)/prefs/stubs
 GlobalBackPrefs_INSTALL_PATH := /Library/PreferenceBundles
 GlobalBackPrefs_RESOURCE_DIRS := prefs/Resources
 GlobalBackPrefs_ARCHS := arm64 arm64e
